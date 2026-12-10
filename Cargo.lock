@@ -2211,6 +2211,7 @@ dependencies = [
  "seriesgate-identity",
  "seriesgate-promql",
  "seriesgate-remote",
+ "seriesgate-storeapi",
  "sha2",
  "snap",
  "tokio",
@@ -2301,6 +2302,23 @@ dependencies = [
  "seriesgate-core",
  "seriesgate-identity",
  "sha2",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "seriesgate-storeapi"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "prost",
+ "seriesgate-core",
  "thiserror",
  "tokio",
  "tracing",

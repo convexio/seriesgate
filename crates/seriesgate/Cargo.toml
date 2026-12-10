@@ -23,6 +23,7 @@ seriesgate-core.workspace = true
 seriesgate-identity.workspace = true
 seriesgate-promql.workspace = true
 seriesgate-remote.workspace = true
+seriesgate-storeapi.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true

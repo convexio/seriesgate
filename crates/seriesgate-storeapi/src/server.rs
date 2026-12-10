@@ -1,0 +1,392 @@
+//! HTTP/2 gRPC server implementing a transparent LBAC-enforcing Thanos StoreAPI filter.
+
+use std::convert::Infallible;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use arc_swap::ArcSwap;
+use bytes::Bytes;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, header};
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Body, Frame, Incoming};
+use hyper::server::conn::http2;
+use hyper::service::service_fn;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use prost::Message;
+use seriesgate_core::{Config, DnfPolicy, StoreFilterConfig};
+use thiserror::Error;
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+
+use crate::filter::{dnf_clause_to_store_matchers, filter_series_response, merge_label_names, merge_label_values};
+use crate::grpc::{GrpcFrameBuffer, decode_unary_grpc, encode_grpc_frame};
+use crate::proto::{LabelNamesRequest, LabelNamesResponse, LabelValuesRequest, LabelValuesResponse, SeriesResponse};
+
+/// Error returned while initializing or running the StoreAPI gRPC LBAC filter.
+#[derive(Debug, Error)]
+pub enum StoreFilterError {
+    #[error("store filter config invalid: {0}")]
+    InvalidConfig(String),
+    #[error("TCP bind failed: {0}")]
+    Bind(String),
+}
+
+type H2Client = Client<HttpConnector, Full<Bytes>>;
+
+/// Channel-backed HTTP/2 streaming body supporting both DATA frames and gRPC TRAILERS.
+struct ChannelBody {
+    rx: mpsc::Receiver<Frame<Bytes>>,
+}
+
+impl Body for ChannelBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(frame)) => Poll::Ready(Some(Ok(frame))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+fn unary_grpc_response(payload: Bytes, status: &str, message: Option<&str>) -> Response<ChannelBody> {
+    let (tx, rx) = mpsc::channel(4);
+    let mut trailers = HeaderMap::new();
+    trailers.insert(HeaderName::from_static("grpc-status"), HeaderValue::from_str(status).unwrap_or_else(|_| HeaderValue::from_static("13")));
+    if let Some(msg) = message
+        && let Ok(val) = HeaderValue::from_str(msg)
+    {
+        trailers.insert(HeaderName::from_static("grpc-message"), val);
+    }
+    let _ = tx.try_send(Frame::data(payload));
+    let _ = tx.try_send(Frame::trailers(trailers));
+    Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, "application/grpc").body(ChannelBody { rx }).expect("valid gRPC response")
+}
+
+fn grpc_error_response(status: &str, message: &str) -> Response<ChannelBody> {
+    let (tx, rx) = mpsc::channel(2);
+    let mut trailers = HeaderMap::new();
+    trailers.insert(HeaderName::from_static("grpc-status"), HeaderValue::from_str(status).unwrap_or_else(|_| HeaderValue::from_static("13")));
+    if let Ok(val) = HeaderValue::from_str(message) {
+        trailers.insert(HeaderName::from_static("grpc-message"), val);
+    }
+    let _ = tx.try_send(Frame::trailers(trailers));
+    Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, "application/grpc").body(ChannelBody { rx }).expect("valid gRPC error response")
+}
+
+fn resolve_caller_dnf(cfg: &Config, sf: &StoreFilterConfig, headers: &HeaderMap) -> Result<DnfPolicy, (String, String)> {
+    // 1. Alerting folder header takes precedence when explicitly provided.
+    if let Some(folder) = headers.get(&sf.folder_header).and_then(|v| v.to_str().ok()).map(str::trim).filter(|s| !s.is_empty()) {
+        return cfg.resolve_access_for_folder(folder).map(|a| a.dnf).map_err(|e| ("13".to_owned(), format!("policy error: {e}")));
+    }
+
+    // 2. Group headers (repeated or semicolon-delimited; never split on comma so LDAP DNs stay intact).
+    let mut groups: Vec<String> = Vec::new();
+    for val in headers.get_all(&sf.groups_header) {
+        if let Ok(s) = val.to_str() {
+            for part in s.split(';') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() {
+                    groups.push(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    if !groups.is_empty() {
+        return cfg.resolve_access_for_groups(&groups).map(|a| a.dnf).map_err(|e| ("13".to_owned(), format!("policy error: {e}")));
+    }
+
+    // 3. Dedicated static sidecar scope if explicitly configured.
+    if !sf.static_groups.is_empty() {
+        return cfg.resolve_access_for_groups(&sf.static_groups).map(|a| a.dnf).map_err(|e| ("13".to_owned(), format!("policy error: {e}")));
+    }
+
+    // Fail-closed: PERMISSION_DENIED (gRPC code 7).
+    Err(("7".to_owned(), format!("missing required '{}' or '{}' gRPC metadata", sf.groups_header, sf.folder_header)))
+}
+
+async fn send_upstream_grpc(client: &H2Client, upstream_base: &str, path: &str, body: Bytes, req_headers: &HeaderMap) -> Result<Response<Incoming>, String> {
+    let uri: Uri = format!("{}{}", upstream_base.trim_end_matches('/'), path).parse().map_err(|e| format!("invalid upstream URI: {e}"))?;
+    let mut builder = Request::builder().method(Method::POST).uri(uri).header(header::CONTENT_TYPE, "application/grpc").header("te", "trailers");
+    for h in ["traceparent", "tracestate", "thanos-tenant"] {
+        if let Some(v) = req_headers.get(h) {
+            builder = builder.header(h, v);
+        }
+    }
+    let req = builder.body(Full::new(body)).map_err(|e| format!("failed building upstream gRPC request: {e}"))?;
+    client.request(req).await.map_err(|e| format!("upstream StoreAPI transport error: {e}"))
+}
+
+async fn handle_grpc_request(
+    req: Request<Incoming>,
+    config_swap: Arc<ArcSwap<Config>>,
+    sf: Arc<StoreFilterConfig>,
+    client: H2Client,
+) -> Result<Response<ChannelBody>, Infallible> {
+    let path = req.uri().path().to_owned();
+    let headers = req.headers().clone();
+    let raw_body = match req.into_body().collect().await {
+        Ok(b) => b.to_bytes(),
+        Err(err) => return Ok(grpc_error_response("13", &format!("failed reading gRPC request body: {err}"))),
+    };
+
+    // Transparently forward Thanos StoreAPI capability discovery (`Info`) and gRPC health probes.
+    if path.starts_with("/thanos.info.Info/") || path.starts_with("/grpc.health.v1.Health/") {
+        return Ok(passthrough_unary(&client, &sf.upstream_url, &path, raw_body, &headers).await);
+    }
+
+    let cfg = config_swap.load();
+    let dnf = match resolve_caller_dnf(&cfg, &sf, &headers) {
+        Ok(d) => d,
+        Err((code, msg)) => return Ok(grpc_error_response(&code, &msg)),
+    };
+
+    match path.as_str() {
+        "/thanos.Store/Series" => Ok(handle_series(&client, &sf.upstream_url, raw_body, &headers, dnf).await),
+        "/thanos.Store/LabelNames" => Ok(handle_label_names(&client, &sf.upstream_url, raw_body, &headers, &dnf).await),
+        "/thanos.Store/LabelValues" => Ok(handle_label_values(&client, &sf.upstream_url, raw_body, &headers, &dnf).await),
+        _ => Ok(grpc_error_response("12", &format!("unimplemented StoreAPI RPC: {path}"))),
+    }
+}
+
+async fn passthrough_unary(client: &H2Client, upstream_base: &str, path: &str, raw_body: Bytes, headers: &HeaderMap) -> Response<ChannelBody> {
+    let mut upstream = match send_upstream_grpc(client, upstream_base, path, raw_body, headers).await {
+        Ok(r) => r,
+        Err(err) => return grpc_error_response("14", &err),
+    };
+    let (tx, rx) = mpsc::channel(16);
+    tokio::spawn(async move {
+        let mut saw_trailers = false;
+        while let Some(frame_res) = upstream.body_mut().frame().await {
+            match frame_res {
+                Ok(frame) => {
+                    if frame.is_trailers() {
+                        saw_trailers = true;
+                    }
+                    if tx.send(frame).await.is_err() {
+                        return;
+                    }
+                }
+                Err(err) => {
+                    warn!(error = %err, "upstream StoreAPI stream error");
+                    break;
+                }
+            }
+        }
+        if !saw_trailers {
+            let mut t = HeaderMap::new();
+            t.insert(HeaderName::from_static("grpc-status"), HeaderValue::from_static("0"));
+            let _ = tx.send(Frame::trailers(t)).await;
+        }
+    });
+    Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, "application/grpc").body(ChannelBody { rx }).expect("valid gRPC response")
+}
+
+async fn handle_series(client: &H2Client, upstream_base: &str, raw_body: Bytes, headers: &HeaderMap, dnf: DnfPolicy) -> Response<ChannelBody> {
+    if dnf.is_deny_all() {
+        return grpc_error_response("0", "");
+    }
+
+    let mut upstream = match send_upstream_grpc(client, upstream_base, "/thanos.Store/Series", raw_body, headers).await {
+        Ok(r) => r,
+        Err(err) => return grpc_error_response("14", &err),
+    };
+
+    let (tx, rx) = mpsc::channel(32);
+    tokio::spawn(async move {
+        let mut fb = GrpcFrameBuffer::default();
+        let mut final_trailers: Option<HeaderMap> = None;
+
+        while let Some(frame_res) = upstream.body_mut().frame().await {
+            let frame = match frame_res {
+                Ok(f) => f,
+                Err(err) => {
+                    let mut t = HeaderMap::new();
+                    t.insert(HeaderName::from_static("grpc-status"), HeaderValue::from_static("14"));
+                    if let Ok(v) = HeaderValue::from_str(&format!("upstream stream error: {err}")) {
+                        t.insert(HeaderName::from_static("grpc-message"), v);
+                    }
+                    let _ = tx.send(Frame::trailers(t)).await;
+                    return;
+                }
+            };
+
+            if let Some(data) = frame.data_ref() {
+                fb.push(data);
+                loop {
+                    match fb.next_frame() {
+                        Ok(Some(payload)) => match SeriesResponse::decode(payload) {
+                            Ok(msg) => match filter_series_response(msg, &dnf) {
+                                Ok(Some(filtered)) => {
+                                    if tx.send(Frame::data(encode_grpc_frame(&filtered))).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    let mut t = HeaderMap::new();
+                                    t.insert(HeaderName::from_static("grpc-status"), HeaderValue::from_static("13"));
+                                    if let Ok(v) = HeaderValue::from_str(&format!("LBAC filter error: {err}")) {
+                                        t.insert(HeaderName::from_static("grpc-message"), v);
+                                    }
+                                    let _ = tx.send(Frame::trailers(t)).await;
+                                    return;
+                                }
+                            },
+                            Err(err) => {
+                                let mut t = HeaderMap::new();
+                                t.insert(HeaderName::from_static("grpc-status"), HeaderValue::from_static("13"));
+                                if let Ok(v) = HeaderValue::from_str(&format!("invalid upstream SeriesResponse: {err}")) {
+                                    t.insert(HeaderName::from_static("grpc-message"), v);
+                                }
+                                let _ = tx.send(Frame::trailers(t)).await;
+                                return;
+                            }
+                        },
+                        Ok(None) => break,
+                        Err(err) => {
+                            let mut t = HeaderMap::new();
+                            t.insert(HeaderName::from_static("grpc-status"), HeaderValue::from_static("13"));
+                            if let Ok(v) = HeaderValue::from_str(&err) {
+                                t.insert(HeaderName::from_static("grpc-message"), v);
+                            }
+                            let _ = tx.send(Frame::trailers(t)).await;
+                            return;
+                        }
+                    }
+                }
+            } else if let Some(tr) = frame.trailers_ref() {
+                final_trailers = Some(tr.clone());
+            }
+        }
+
+        let trailers = final_trailers.unwrap_or_else(|| {
+            let mut t = HeaderMap::new();
+            t.insert(HeaderName::from_static("grpc-status"), HeaderValue::from_static("0"));
+            t
+        });
+        let _ = tx.send(Frame::trailers(trailers)).await;
+    });
+
+    Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, "application/grpc").body(ChannelBody { rx }).expect("valid gRPC Series response")
+}
+
+async fn handle_label_names(client: &H2Client, upstream_base: &str, raw_body: Bytes, headers: &HeaderMap, dnf: &DnfPolicy) -> Response<ChannelBody> {
+    if dnf.is_deny_all() {
+        return unary_grpc_response(encode_grpc_frame(&LabelNamesResponse::default()), "0", None);
+    }
+    let req: LabelNamesRequest = match decode_unary_grpc(&raw_body) {
+        Ok(r) => r,
+        Err(err) => return grpc_error_response("3", &err),
+    };
+    if dnf.is_unrestricted() {
+        return passthrough_unary(client, upstream_base, "/thanos.Store/LabelNames", raw_body, headers).await;
+    }
+
+    let mut responses = Vec::with_capacity(dnf.clauses().len());
+    for clause in dnf.clauses() {
+        let mut sub_req = req.clone();
+        sub_req.matchers.extend(dnf_clause_to_store_matchers(clause));
+        let upstream = match send_upstream_grpc(client, upstream_base, "/thanos.Store/LabelNames", encode_grpc_frame(&sub_req), headers).await {
+            Ok(r) => r,
+            Err(err) => return grpc_error_response("14", &err),
+        };
+        let bytes = match upstream.into_body().collect().await {
+            Ok(c) => c.to_bytes(),
+            Err(err) => return grpc_error_response("14", &format!("upstream LabelNames read failed: {err}")),
+        };
+        let parsed: LabelNamesResponse = match decode_unary_grpc(&bytes) {
+            Ok(p) => p,
+            Err(err) => return grpc_error_response("13", &err),
+        };
+        responses.push(parsed);
+    }
+
+    let merged = merge_label_names(responses, req.limit);
+    unary_grpc_response(encode_grpc_frame(&merged), "0", None)
+}
+
+async fn handle_label_values(client: &H2Client, upstream_base: &str, raw_body: Bytes, headers: &HeaderMap, dnf: &DnfPolicy) -> Response<ChannelBody> {
+    if dnf.is_deny_all() {
+        return unary_grpc_response(encode_grpc_frame(&LabelValuesResponse::default()), "0", None);
+    }
+    let req: LabelValuesRequest = match decode_unary_grpc(&raw_body) {
+        Ok(r) => r,
+        Err(err) => return grpc_error_response("3", &err),
+    };
+    if dnf.is_unrestricted() {
+        return passthrough_unary(client, upstream_base, "/thanos.Store/LabelValues", raw_body, headers).await;
+    }
+
+    let mut responses = Vec::with_capacity(dnf.clauses().len());
+    for clause in dnf.clauses() {
+        let mut sub_req = req.clone();
+        sub_req.matchers.extend(dnf_clause_to_store_matchers(clause));
+        let upstream = match send_upstream_grpc(client, upstream_base, "/thanos.Store/LabelValues", encode_grpc_frame(&sub_req), headers).await {
+            Ok(r) => r,
+            Err(err) => return grpc_error_response("14", &err),
+        };
+        let bytes = match upstream.into_body().collect().await {
+            Ok(c) => c.to_bytes(),
+            Err(err) => return grpc_error_response("14", &format!("upstream LabelValues read failed: {err}")),
+        };
+        let parsed: LabelValuesResponse = match decode_unary_grpc(&bytes) {
+            Ok(p) => p,
+            Err(err) => return grpc_error_response("13", &err),
+        };
+        responses.push(parsed);
+    }
+
+    let merged = merge_label_values(responses, req.limit);
+    unary_grpc_response(encode_grpc_frame(&merged), "0", None)
+}
+
+/// Serve the Thanos StoreAPI gRPC LBAC filter on `listener` until `shutdown` completes.
+pub async fn serve_store_filter<F>(listener: TcpListener, config_swap: Arc<ArcSwap<Config>>, sf: StoreFilterConfig, shutdown: F) -> Result<(), StoreFilterError>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let listen_addr = listener.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| sf.listen.clone());
+    info!(listen = %listen_addr, upstream = %sf.upstream_url, "seriesgate Thanos StoreAPI gRPC LBAC filter listening");
+
+    let client: H2Client = Client::builder(TokioExecutor::new()).http2_only(true).build_http();
+    let sf = Arc::new(sf);
+    tokio::pin!(shutdown);
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            accepted = listener.accept() => {
+                let (stream, peer_addr) = match accepted {
+                    Ok(p) => p,
+                    Err(err) => {
+                        warn!(error = %err, "TCP accept error on StoreAPI gRPC listener");
+                        continue;
+                    }
+                };
+                let cfg_swap = Arc::clone(&config_swap);
+                let sf = Arc::clone(&sf);
+                let client = client.clone();
+
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |req| {
+                        handle_grpc_request(req, Arc::clone(&cfg_swap), Arc::clone(&sf), client.clone())
+                    });
+                    if let Err(err) = http2::Builder::new(TokioExecutor::new()).serve_connection(io, svc).await {
+                        debug!(peer = %peer_addr, error = %err, "StoreAPI gRPC connection closed");
+                    }
+                });
+            }
+        }
+    }
+
+    Ok(())
+}

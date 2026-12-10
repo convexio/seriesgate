@@ -58,6 +58,10 @@ pub struct Config {
     #[serde(default)]
     pub split: Option<SplitConfig>,
 
+    /// Optional Thanos StoreAPI gRPC LBAC filter (`--mode store-filter` or co-hosted).
+    #[serde(default)]
+    pub store_filter: Option<StoreFilterConfig>,
+
     /// Global deny matchers intersected into every non-admin access policy.
     #[serde(default)]
     pub global_deny: BTreeMap<String, String>,
@@ -439,6 +443,40 @@ fn default_min_split_span() -> PromDuration {
     PromDuration::from_secs(3_600)
 }
 
+/// Optional Thanos StoreAPI gRPC LBAC filter configuration (`[store_filter]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreFilterConfig {
+    /// Enable the Thanos StoreAPI gRPC LBAC filter server.
+    #[serde(default)]
+    pub enabled: bool,
+    /// gRPC HTTP/2 listen address (e.g. `0.0.0.0:10901`).
+    #[serde(default = "default_store_filter_listen")]
+    pub listen: String,
+    /// Upstream Thanos StoreAPI HTTP/2 endpoint URL (e.g. `http://thanos-store:10901`).
+    pub upstream_url: String,
+    /// gRPC metadata header carrying caller group DNs/names (comma- or semicolon-separated, or repeated).
+    #[serde(default = "default_store_groups_header")]
+    pub groups_header: String,
+    /// gRPC metadata header carrying Grafana alerting folder (`X-Rule-Folder`).
+    #[serde(default = "default_store_folder_header")]
+    pub folder_header: String,
+    /// Optional static group list for a dedicated single-scope StoreAPI filter sidecar.
+    #[serde(default)]
+    pub static_groups: Vec<String>,
+}
+
+fn default_store_filter_listen() -> String {
+    "0.0.0.0:10901".to_owned()
+}
+
+fn default_store_groups_header() -> String {
+    "x-seriesgate-groups".to_owned()
+}
+
+fn default_store_folder_header() -> String {
+    "x-seriesgate-folder".to_owned()
+}
+
 /// Optional open HTTP remote-config pull & heartbeat settings (Phase 2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteConfig {
@@ -577,6 +615,15 @@ impl Config {
             if split.hot_pool == split.cold_pool {
                 return Err(ConfigError::Validation("split.hot_pool and split.cold_pool must refer to different pools".to_owned()));
             }
+        }
+
+        if let Some(sf) = &self.store_filter
+            && sf.enabled
+        {
+            if sf.listen.trim().is_empty() {
+                return Err(ConfigError::Validation("store_filter.listen must not be empty".to_owned()));
+            }
+            validate_http_url("store_filter.upstream_url", &sf.upstream_url)?;
         }
 
         // Validate routes.
