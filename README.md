@@ -23,15 +23,16 @@ flowchart LR
 
 ## Status
 
-**Phase 1 (`v0.1.0`) & Phase 2 (`v0.2.0`+) implemented:**
+**Standalone v0.4.0+ / v1.0.0-rc.1 feature-complete:**
 
 - `seriesgate-core` — TOML configuration schema, `PromDuration`, `file://` & `${ENV}` secret resolution, exact DNF LBAC algebra, and route classifier
 - `seriesgate-promql` — PromQL AST effective time-range analyzer, DNF selector rewriter, and `match[]` enforcer
 - `seriesgate-identity` — OIDC/JWKS, `X-Grafana-Id`, inbound TLS/mTLS (`PeerIdentity` CN extraction), transport-authenticated `X-Grafana-User`, non-escalating `FromAlert`, and LDAPS resolver (NetIQ eDirectory, Active Directory, OpenLDAP)
 - `seriesgate-backfeed` — Snappy/zstd Grafana Remote Write bridge to Thanos Receive with bit-exact `StaleNaN` preservation and HA deduplication
 - `seriesgate-remote` — Open HTTP remote-config pull (`If-None-Match` / SHA-256), atomic disk cache, rollback-safe `ArcSwap` reload, and periodic JSON heartbeat
-- `seriesgate` — Default-deny Axum HTTP/HTTPS (mTLS) proxy, self-metrics (`/metrics`, `/healthz`, `/readyz`), SIGHUP hot-reload, `check-config`, and `explain` CLI
-- Packaging — Non-root distroless `Dockerfile`, Helm chart (`charts/seriesgate/`), and Docker Compose E2E harness (`tests/e2e/`)
+- `seriesgate-storeapi` — Optional Thanos StoreAPI HTTP/2 gRPC LBAC filter (`--mode store-filter` / `[store_filter]`) enforcing arbitrary multi-dimensional DNF policies directly on `Series`, `LabelNames`, and `LabelValues` streams
+- `seriesgate` — Default-deny Axum HTTP/HTTPS (mTLS) proxy, cross-tier `query_range` splitting & matrix stitching (`[split]`), W3C `traceparent` propagation, self-metrics (`/metrics`, `/healthz`, `/readyz`), SIGHUP hot-reload, `check-config`, and `explain` CLI
+- Packaging & Releases — Non-root distroless `Dockerfile`, Helm chart (`charts/seriesgate/`), Docker Compose E2E harness (`tests/e2e/`), multi-arch OCI + Cosign + SPDX SBOM release pipeline
 
 See:
 
@@ -39,6 +40,7 @@ See:
 - [Open Remote-Config Protocol](docs/remote-config.md)
 - [Hot-Path Benchmarks](docs/benchmarks.md)
 - [Implementation Roadmap & Plan](docs/roadmap.md)
+- [Changelog](CHANGELOG.md) · [Security Policy](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 ## Quickstart
 

@@ -1,0 +1,124 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  build-binaries:
+    name: Build Release Binary (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build stripped release binary
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+        run: |
+          set -eu
+          cargo build --locked --release --target "${{ matrix.target }}" -p seriesgate --bin seriesgate
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/seriesgate" "dist/seriesgate-linux-${{ matrix.arch }}"
+          tar -C dist -czf "dist/seriesgate-${{ github.ref_name }}-linux-${{ matrix.arch }}.tar.gz" "seriesgate-linux-${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.arch }}
+          path: dist/*
+
+  oci-and-release:
+    name: Publish Multi-Arch OCI, Helm Chart, SBOM & GitHub Release
+    needs: [build-binaries]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binary-*
+          path: dist
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@v3
+      - uses: anchore/sbom-action/download-syft@v0
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.17.3
+
+      - name: Build & push multi-arch distroless OCI image
+        id: oci
+        run: |
+          set -eu
+          TAG="${GITHUB_REF_NAME#v}"
+          IMAGE="${REGISTRY}/${IMAGE_NAME,,}"
+          docker buildx build \
+            --platform linux/amd64,linux/arm64 \
+            --push \
+            --metadata-file /tmp/oci-meta.json \
+            --label "org.opencontainers.image.title=Seriesgate" \
+            --label "org.opencontainers.image.version=${TAG}" \
+            --label "org.opencontainers.image.licenses=Apache-2.0" \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            -t "${IMAGE}:${TAG}" \
+            -t "${IMAGE}:latest" \
+            .
+          DIGEST="$(jq -r '."containerimage.digest"' /tmp/oci-meta.json)"
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Sign OCI image with Cosign (keyless OIDC)
+        run: |
+          cosign sign --yes "${{ steps.oci.outputs.image }}@${{ steps.oci.outputs.digest }}"
+
+      - name: Generate SPDX SBOM and SHA-256 checksums
+        run: |
+          set -eu
+          syft dir:. -o spdx-json="dist/seriesgate-${GITHUB_REF_NAME}.spdx.json"
+          (cd dist && sha256sum seriesgate-*.tar.gz seriesgate-*.spdx.json > checksums.txt)
+
+      - name: Package & push Helm OCI chart
+        run: |
+          set -eu
+          VERSION="${GITHUB_REF_NAME#v}"
+          helm registry login "${REGISTRY}" --username "${GITHUB_ACTOR}" --password "${GITHUB_TOKEN}"
+          helm package charts/seriesgate --version "${VERSION}" --app-version "${VERSION}" -d dist
+          helm push "dist/seriesgate-${VERSION}.tgz" "oci://${REGISTRY}/${GITHUB_REPOSITORY_OWNER,,}/charts"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/seriesgate-*.tar.gz \
+            dist/seriesgate-*.tgz \
+            dist/seriesgate-*.spdx.json \
+            dist/checksums.txt \
+            --generate-notes
