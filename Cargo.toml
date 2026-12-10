@@ -10,6 +10,7 @@ publish = false
 rust-version = "1.99"
 
 [workspace.dependencies]
+seriesgate-backfeed = { path = "crates/seriesgate-backfeed" }
 seriesgate-core = { path = "crates/seriesgate-core" }
 seriesgate-identity = { path = "crates/seriesgate-identity" }
 seriesgate-promql = { path = "crates/seriesgate-promql" }
@@ -23,10 +24,11 @@ hex = "0.4.3"
 http = "1"
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-aws-lc-rs"] }
-moka = { version = "0.12.16", features = ["future"] }
+moka = { version = "0.12.16", features = ["future", "sync"] }
 prometheus-client = "0.26.0"
 promql-parser = "0.11.1"
 proptest = "1.12.0"
+prost = "0.14.6"
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "http2"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
@@ -35,6 +37,7 @@ secrecy = "0.10.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11.3"
+snap = "1.1.2"
 thiserror = "2"
 tokio = { version = "1.54.1", features = ["full"] }
 toml = "1.1"
@@ -42,6 +45,7 @@ tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 url = "2"
+zstd = "0.13.6"
 
 [profile.dev.package."*"]
 opt-level = 1

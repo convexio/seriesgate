@@ -52,6 +52,12 @@ pub struct ReloadLabels {
     pub result: String,
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct BackfeedStatusLabels {
+    pub endpoint: String,
+    pub status: String,
+}
+
 /// Prometheus metrics registry for Seriesgate.
 pub struct Metrics {
     registry: Registry,
@@ -61,6 +67,9 @@ pub struct Metrics {
     pub pool_dispatches_total: Family<DispatchLabels, Counter>,
     pub upstream_errors_total: Family<UpstreamErrorLabels, Counter>,
     pub config_reloads_total: Family<ReloadLabels, Counter>,
+    pub backfeed_requests_total: Family<BackfeedStatusLabels, Counter>,
+    pub backfeed_series_total: Counter,
+    pub backfeed_duplicates_suppressed_total: Counter,
 }
 
 impl Metrics {
@@ -86,7 +95,37 @@ impl Metrics {
         let config_reloads_total = Family::<ReloadLabels, Counter>::default();
         registry.register("seriesgate_config_reloads", "SIGHUP configuration reload outcomes", config_reloads_total.clone());
 
-        Self { registry, requests_total, request_duration_seconds, rbac_decisions_total, pool_dispatches_total, upstream_errors_total, config_reloads_total }
+        let backfeed_requests_total = Family::<BackfeedStatusLabels, Counter>::default();
+        registry.register("seriesgate_backfeed_requests", "Total Grafana Remote Write backfeed requests", backfeed_requests_total.clone());
+
+        let backfeed_series_total = Counter::default();
+        registry.register("seriesgate_backfeed_series", "Total time series accepted via Remote Write backfeed", backfeed_series_total.clone());
+
+        let backfeed_duplicates_suppressed_total = Counter::default();
+        registry.register(
+            "seriesgate_backfeed_duplicates_suppressed",
+            "Total HA duplicate samples or conflicts suppressed on backfeed",
+            backfeed_duplicates_suppressed_total.clone(),
+        );
+
+        Self {
+            registry,
+            requests_total,
+            request_duration_seconds,
+            rbac_decisions_total,
+            pool_dispatches_total,
+            upstream_errors_total,
+            config_reloads_total,
+            backfeed_requests_total,
+            backfeed_series_total,
+            backfeed_duplicates_suppressed_total,
+        }
+    }
+
+    pub fn observe_backfeed(&self, endpoint: &str, status: StatusCode, series: u64, duplicates: u64) {
+        self.backfeed_requests_total.get_or_create(&BackfeedStatusLabels { endpoint: endpoint.to_owned(), status: status.as_u16().to_string() }).inc();
+        self.backfeed_series_total.inc_by(series);
+        self.backfeed_duplicates_suppressed_total.inc_by(duplicates);
     }
 
     /// Encode all registered metrics in OpenMetrics text format.

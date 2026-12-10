@@ -16,6 +16,7 @@ prometheus-client.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+seriesgate-backfeed.workspace = true
 seriesgate-core.workspace = true
 seriesgate-identity.workspace = true
 seriesgate-promql.workspace = true
@@ -25,7 +26,10 @@ tracing-subscriber.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+prost.workspace = true
+snap.workspace = true
 tower.workspace = true
+zstd.workspace = true
 
 [lints]
 workspace = true
