@@ -69,6 +69,7 @@ pub struct Metrics {
     pub pool_dispatches_total: Family<DispatchLabels, Counter>,
     pub upstream_errors_total: Family<UpstreamErrorLabels, Counter>,
     pub config_reloads_total: Family<ReloadLabels, Counter>,
+    pub tls_reloads_total: Family<ReloadLabels, Counter>,
     pub backfeed_requests_total: Family<BackfeedStatusLabels, Counter>,
     pub backfeed_series_total: Counter,
     pub backfeed_duplicates_suppressed_total: Counter,
@@ -105,6 +106,9 @@ impl Metrics {
 
         let config_reloads_total = Family::<ReloadLabels, Counter>::default();
         registry.register("seriesgate_config_reloads", "SIGHUP configuration reload outcomes", config_reloads_total.clone());
+
+        let tls_reloads_total = Family::<ReloadLabels, Counter>::default();
+        registry.register("seriesgate_tls_reloads", "Live TLS certificate, key, and client-CA reload outcomes", tls_reloads_total.clone());
 
         let backfeed_requests_total = Family::<BackfeedStatusLabels, Counter>::default();
         registry.register("seriesgate_backfeed_requests", "Total Grafana Remote Write backfeed requests", backfeed_requests_total.clone());
@@ -145,6 +149,7 @@ impl Metrics {
             pool_dispatches_total,
             upstream_errors_total,
             config_reloads_total,
+            tls_reloads_total,
             backfeed_requests_total,
             backfeed_series_total,
             backfeed_duplicates_suppressed_total,
@@ -221,6 +226,10 @@ impl Metrics {
 
     pub fn inc_reload(&self, result: &str) {
         self.config_reloads_total.get_or_create(&ReloadLabels { result: result.to_owned() }).inc();
+    }
+
+    pub fn inc_tls_reload(&self, result: &str) {
+        self.tls_reloads_total.get_or_create(&ReloadLabels { result: result.to_owned() }).inc();
     }
 
     pub fn observe_request(&self, endpoint: &str, pool: &str, status: StatusCode, duration_secs: f64) {

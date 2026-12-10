@@ -11,9 +11,9 @@ pub mod routing;
 pub mod secrets;
 
 pub use config::{
-    AccessPolicy, AlertingAuthConfig, AuthConfig, AuthMode, BackfeedConfig, BackfeedDedupMode, BackfeedRoute, Config, ConfigError, GuardrailsConfig,
-    LdapConfig, LdapSchema, OidcConfig, PoolConfig, RemoteConfig, ResolvedAccess, RoutePredicate, RouteRule, ServerTlsConfig, SplitConfig, StoreFilterConfig,
-    TrustedHeaderConfig,
+    AccessPolicy, AlertingAuthConfig, AuthConfig, AuthMode, BackfeedConfig, BackfeedDedupMode, BackfeedRoute, Config, ConfigError,
+    DEFAULT_TLS_RELOAD_INTERVAL_SECS, GuardrailsConfig, LdapConfig, LdapSchema, OidcConfig, PoolConfig, RemoteConfig, ResolvedAccess, RoutePredicate,
+    RouteRule, ServerTlsConfig, SplitConfig, StoreFilterConfig, TrustedHeaderConfig, UpstreamTlsConfig,
 };
 pub use dnf::{ConjunctiveClause, DnfPolicy, PruneOutcome};
 pub use duration::{DurationError, PromDuration};
@@ -198,5 +198,59 @@ tenant = "alerts"
 "#;
         let err = Config::from_toml_str(bad).expect_err("empty allowed_metrics must fail");
         assert!(err.to_string().contains("allowed_metrics"));
+    }
+
+    #[test]
+    fn validates_tls_reload_interval_and_store_filter_tls() {
+        let valid = r#"
+[tls]
+cert_file = "/etc/tls/server.crt"
+key_file = "/etc/tls/server.key"
+
+[store_filter]
+enabled = true
+listen = "127.0.0.1:10901"
+upstream_url = "https://thanos-store.example.internal:10901"
+
+[store_filter.tls]
+cert_file = "/etc/tls/store.crt"
+key_file = "/etc/tls/store.key"
+client_ca_file = "/etc/tls/ca.crt"
+require_client_cert = true
+reload_interval = "0s"
+
+[store_filter.upstream_tls]
+ca_file = "/etc/tls/ca.crt"
+client_cert_file = "/etc/tls/client.crt"
+client_key_file = "/etc/tls/client.key"
+server_name = "thanos-store.example.internal"
+"#;
+        let cfg = Config::from_toml_str(valid).expect("valid store_filter TLS config");
+        assert_eq!(cfg.tls.as_ref().unwrap().effective_reload_interval(), Some(std::time::Duration::from_secs(30)));
+        assert_eq!(cfg.store_filter.as_ref().unwrap().tls.as_ref().unwrap().effective_reload_interval(), None);
+
+        let mismatched = r#"
+[store_filter]
+enabled = true
+upstream_url = "https://thanos-store.example.internal:10901"
+
+[store_filter.upstream_tls]
+client_cert_file = "/etc/tls/client.crt"
+"#;
+        let err = Config::from_toml_str(mismatched).expect_err("half-configured mTLS must fail");
+        assert!(err.to_string().contains("client_cert_file and store_filter.upstream_tls.client_key_file"));
+
+        let missing_ca = r#"
+[store_filter]
+enabled = true
+upstream_url = "https://thanos-store.example.internal:10901"
+
+[store_filter.tls]
+cert_file = "/etc/tls/store.crt"
+key_file = "/etc/tls/store.key"
+require_client_cert = true
+"#;
+        let err = Config::from_toml_str(missing_ca).expect_err("require_client_cert without CA must fail");
+        assert!(err.to_string().contains("store_filter.tls.client_ca_file"));
     }
 }

@@ -83,7 +83,10 @@ pub struct Config {
     pub remote: Option<RemoteConfig>,
 }
 
-/// Optional inbound TLS / mTLS server configuration for the proxy HTTP listener.
+/// Default periodic TLS certificate/key/CA reload interval (`30s`).
+pub const DEFAULT_TLS_RELOAD_INTERVAL_SECS: u64 = 30;
+
+/// Optional inbound TLS / mTLS server configuration for the proxy or StoreAPI listener.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerTlsConfig {
     /// Path to PEM-encoded server certificate chain.
@@ -96,6 +99,38 @@ pub struct ServerTlsConfig {
     /// Require a verified client certificate on every TLS connection (requires `client_ca_file`).
     #[serde(default)]
     pub require_client_cert: bool,
+    /// Periodic interval for polling TLS PEM files on disk for zero-downtime hot-reload.
+    /// Defaults to `30s` when unset; set to `0s` to disable periodic polling (SIGHUP still reloads).
+    #[serde(default)]
+    pub reload_interval: Option<PromDuration>,
+}
+
+impl ServerTlsConfig {
+    /// Effective certificate/key/client-CA reload polling interval (`None` when disabled via `0s`).
+    pub fn effective_reload_interval(&self) -> Option<std::time::Duration> {
+        match self.reload_interval {
+            Some(d) if d.is_zero() => None,
+            Some(d) => Some(d.as_std()),
+            None => Some(std::time::Duration::from_secs(DEFAULT_TLS_RELOAD_INTERVAL_SECS)),
+        }
+    }
+}
+
+/// Optional outbound TLS / mTLS client configuration for upstream connections (e.g. StoreAPI gRPC).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UpstreamTlsConfig {
+    /// Optional PEM-encoded CA bundle for verifying the upstream server certificate.
+    #[serde(default)]
+    pub ca_file: Option<String>,
+    /// Optional PEM-encoded client certificate chain for upstream mTLS authentication.
+    #[serde(default)]
+    pub client_cert_file: Option<String>,
+    /// Optional PEM-encoded client private key for upstream mTLS authentication.
+    #[serde(default)]
+    pub client_key_file: Option<String>,
+    /// Optional TLS SNI / server hostname override when verifying the upstream certificate.
+    #[serde(default)]
+    pub server_name: Option<String>,
 }
 
 /// Supported interactive caller authentication modes.
@@ -452,7 +487,7 @@ pub struct StoreFilterConfig {
     /// gRPC HTTP/2 listen address (e.g. `0.0.0.0:10901`).
     #[serde(default = "default_store_filter_listen")]
     pub listen: String,
-    /// Upstream Thanos StoreAPI HTTP/2 endpoint URL (e.g. `http://thanos-store:10901`).
+    /// Upstream Thanos StoreAPI HTTP/2 endpoint URL (e.g. `http://thanos-store:10901` or `https://thanos-store:10901`).
     pub upstream_url: String,
     /// gRPC metadata header carrying caller group DNs/names (comma- or semicolon-separated, or repeated).
     #[serde(default = "default_store_groups_header")]
@@ -463,6 +498,12 @@ pub struct StoreFilterConfig {
     /// Optional static group list for a dedicated single-scope StoreAPI filter sidecar.
     #[serde(default)]
     pub static_groups: Vec<String>,
+    /// Optional inbound TLS / mTLS configuration for the StoreAPI HTTP/2 listener (with live hot-reload).
+    #[serde(default)]
+    pub tls: Option<ServerTlsConfig>,
+    /// Optional outbound TLS / mTLS client configuration for the upstream StoreAPI endpoint.
+    #[serde(default)]
+    pub upstream_tls: Option<UpstreamTlsConfig>,
 }
 
 fn default_store_filter_listen() -> String {
@@ -537,12 +578,7 @@ impl Config {
         }
 
         if let Some(tls) = &self.tls {
-            if tls.cert_file.trim().is_empty() || tls.key_file.trim().is_empty() {
-                return Err(ConfigError::Validation("tls.cert_file and tls.key_file must not be empty".to_owned()));
-            }
-            if tls.require_client_cert && tls.client_ca_file.as_deref().is_none_or(|p| p.trim().is_empty()) {
-                return Err(ConfigError::Validation("tls.require_client_cert = true requires tls.client_ca_file".to_owned()));
-            }
+            validate_server_tls_config("tls", tls)?;
         }
 
         // Validate auth config.
@@ -624,6 +660,12 @@ impl Config {
                 return Err(ConfigError::Validation("store_filter.listen must not be empty".to_owned()));
             }
             validate_http_url("store_filter.upstream_url", &sf.upstream_url)?;
+            if let Some(tls) = &sf.tls {
+                validate_server_tls_config("store_filter.tls", tls)?;
+            }
+            if let Some(up_tls) = &sf.upstream_tls {
+                validate_upstream_tls_config("store_filter.upstream_tls", up_tls)?;
+            }
         }
 
         // Validate routes.
@@ -754,9 +796,59 @@ fn parse_matcher_map(map: &BTreeMap<String, String>) -> Result<Vec<LabelMatcher>
     Ok(out)
 }
 
+fn validate_server_tls_config(prefix: &str, tls: &ServerTlsConfig) -> Result<(), ConfigError> {
+    if tls.cert_file.trim().is_empty() || tls.key_file.trim().is_empty() {
+        return Err(ConfigError::Validation(format!("{prefix}.cert_file and {prefix}.key_file must not be empty")));
+    }
+    if let Some(ca) = &tls.client_ca_file
+        && ca.trim().is_empty()
+    {
+        return Err(ConfigError::Validation(format!("{prefix}.client_ca_file must not be empty when set")));
+    }
+    if tls.require_client_cert && tls.client_ca_file.as_deref().is_none_or(|p| p.trim().is_empty()) {
+        return Err(ConfigError::Validation(format!("{prefix}.require_client_cert = true requires {prefix}.client_ca_file")));
+    }
+    Ok(())
+}
+
+fn validate_upstream_tls_config(prefix: &str, tls: &UpstreamTlsConfig) -> Result<(), ConfigError> {
+    if let Some(ca) = &tls.ca_file
+        && ca.trim().is_empty()
+    {
+        return Err(ConfigError::Validation(format!("{prefix}.ca_file must not be empty when set")));
+    }
+    if let Some(cert) = &tls.client_cert_file
+        && cert.trim().is_empty()
+    {
+        return Err(ConfigError::Validation(format!("{prefix}.client_cert_file must not be empty when set")));
+    }
+    if let Some(key) = &tls.client_key_file
+        && key.trim().is_empty()
+    {
+        return Err(ConfigError::Validation(format!("{prefix}.client_key_file must not be empty when set")));
+    }
+    if tls.client_cert_file.is_some() != tls.client_key_file.is_some() {
+        return Err(ConfigError::Validation(format!("{prefix}.client_cert_file and {prefix}.client_key_file must both be set for mTLS")));
+    }
+    if let Some(sn) = &tls.server_name
+        && sn.trim().is_empty()
+    {
+        return Err(ConfigError::Validation(format!("{prefix}.server_name must not be empty when set")));
+    }
+    Ok(())
+}
+
 fn validate_http_url(field: &str, url: &str) -> Result<(), ConfigError> {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
+    let rest = if let Some(r) = url.strip_prefix("http://") {
+        r
+    } else if let Some(r) = url.strip_prefix("https://") {
+        r
+    } else {
         return Err(ConfigError::Validation(format!("{field} must start with http:// or https://")));
+    };
+    let host_port = rest.split('/').next().unwrap_or("");
+    if host_port.trim().is_empty() {
+        return Err(ConfigError::Validation(format!("{field} must include a non-empty host")));
     }
     Ok(())
 }
