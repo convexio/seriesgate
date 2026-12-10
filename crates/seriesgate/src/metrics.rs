@@ -1,6 +1,7 @@
 //! Prometheus self-metrics and health/readiness endpoints.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::Router;
 use axum::extract::State;
@@ -14,6 +15,7 @@ use prometheus_client::metrics::family::Family;
 use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
 use prometheus_client::registry::Registry;
 use serde_json::json;
+use seriesgate_remote::HeartbeatCounters;
 
 use crate::state::AppState;
 
@@ -70,6 +72,11 @@ pub struct Metrics {
     pub backfeed_requests_total: Family<BackfeedStatusLabels, Counter>,
     pub backfeed_series_total: Counter,
     pub backfeed_duplicates_suppressed_total: Counter,
+    pub remote_polls_total: Family<ReloadLabels, Counter>,
+    pub remote_heartbeats_total: Family<ReloadLabels, Counter>,
+    total_requests_atomic: AtomicU64,
+    total_rbac_denied_atomic: AtomicU64,
+    total_upstream_errors_atomic: AtomicU64,
 }
 
 impl Metrics {
@@ -108,6 +115,12 @@ impl Metrics {
             backfeed_duplicates_suppressed_total.clone(),
         );
 
+        let remote_polls_total = Family::<ReloadLabels, Counter>::default();
+        registry.register("seriesgate_remote_polls", "Remote control-plane configuration poll outcomes", remote_polls_total.clone());
+
+        let remote_heartbeats_total = Family::<ReloadLabels, Counter>::default();
+        registry.register("seriesgate_remote_heartbeats", "Remote control-plane heartbeat outcomes", remote_heartbeats_total.clone());
+
         Self {
             registry,
             requests_total,
@@ -119,6 +132,11 @@ impl Metrics {
             backfeed_requests_total,
             backfeed_series_total,
             backfeed_duplicates_suppressed_total,
+            remote_polls_total,
+            remote_heartbeats_total,
+            total_requests_atomic: AtomicU64::new(0),
+            total_rbac_denied_atomic: AtomicU64::new(0),
+            total_upstream_errors_atomic: AtomicU64::new(0),
         }
     }
 
@@ -126,6 +144,23 @@ impl Metrics {
         self.backfeed_requests_total.get_or_create(&BackfeedStatusLabels { endpoint: endpoint.to_owned(), status: status.as_u16().to_string() }).inc();
         self.backfeed_series_total.inc_by(series);
         self.backfeed_duplicates_suppressed_total.inc_by(duplicates);
+    }
+
+    pub fn inc_remote_poll(&self, result: &str) {
+        self.remote_polls_total.get_or_create(&ReloadLabels { result: result.to_owned() }).inc();
+    }
+
+    pub fn inc_remote_heartbeat(&self, result: &str) {
+        self.remote_heartbeats_total.get_or_create(&ReloadLabels { result: result.to_owned() }).inc();
+    }
+
+    pub fn snapshot_counters(&self) -> HeartbeatCounters {
+        HeartbeatCounters {
+            requests_total: self.total_requests_atomic.load(Ordering::Relaxed),
+            rbac_denied_total: self.total_rbac_denied_atomic.load(Ordering::Relaxed),
+            upstream_errors_total: self.total_upstream_errors_atomic.load(Ordering::Relaxed),
+            backfeed_series_total: self.backfeed_series_total.get(),
+        }
     }
 
     /// Encode all registered metrics in OpenMetrics text format.
@@ -137,6 +172,9 @@ impl Metrics {
 
     pub fn inc_rbac(&self, outcome: &str) {
         self.rbac_decisions_total.get_or_create(&RbacLabels { outcome: outcome.to_owned() }).inc();
+        if matches!(outcome, "deny" | "ambiguous" | "unauthenticated") {
+            self.total_rbac_denied_atomic.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn inc_dispatch(&self, route: &str, pool: &str) {
@@ -145,6 +183,7 @@ impl Metrics {
 
     pub fn inc_upstream_error(&self, pool: &str, kind: &str) {
         self.upstream_errors_total.get_or_create(&UpstreamErrorLabels { pool: pool.to_owned(), kind: kind.to_owned() }).inc();
+        self.total_upstream_errors_atomic.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn inc_reload(&self, result: &str) {
@@ -152,6 +191,7 @@ impl Metrics {
     }
 
     pub fn observe_request(&self, endpoint: &str, pool: &str, status: StatusCode, duration_secs: f64) {
+        self.total_requests_atomic.fetch_add(1, Ordering::Relaxed);
         self.requests_total.get_or_create(&RequestLabels { endpoint: endpoint.to_owned(), pool: pool.to_owned(), status: status.as_u16().to_string() }).inc();
         self.request_duration_seconds.get_or_create(&LatencyLabels { endpoint: endpoint.to_owned(), pool: pool.to_owned() }).observe(duration_secs);
     }

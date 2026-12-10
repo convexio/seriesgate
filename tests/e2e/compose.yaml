@@ -14,11 +14,12 @@ services:
     image: quay.io/thanos/thanos:v0.39.2
     command:
       - receive
-      - --tsdb.path=/var/thanos/receive
+      - --tsdb.path=/tmp/thanos-receive
       - --grpc-address=0.0.0.0:10901
       - --http-address=0.0.0.0:10902
       - --remote-write.address=0.0.0.0:19291
       - --receive.local-endpoint=thanos-receive:10901
+      - --receive.tenant-header=X-Scope-OrgID
       - --label=receive_replica="0"
 
   thanos-query-ops:

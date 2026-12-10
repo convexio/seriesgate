@@ -1,0 +1,292 @@
+//! HTTP pull & heartbeat client with atomic validation, rollback-safe retention, and disk cache.
+
+use std::fs;
+use std::time::Instant;
+
+use http::{StatusCode, header};
+use secrecy::{ExposeSecret, SecretString};
+use seriesgate_core::{Config, RemoteConfig};
+use seriesgate_identity::tls::build_reqwest_client_with_mtls;
+use tokio::sync::RwLock;
+use tracing::{info, warn};
+
+use crate::RemoteError;
+use crate::cache::{DiskCache, sha256_hex};
+use crate::protocol::{ARTIFACT_HEADER, HeartbeatCounters, HeartbeatPayload, INSTANCE_HEADER, RemoteStatus, derive_heartbeat_url};
+
+/// Outcome of a single configuration pull attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollOutcome {
+    /// Control plane returned `304 Not Modified` or body digest matched currently applied config.
+    NotModified,
+    /// Fetched, validated, and applied a new configuration atomically.
+    Applied { sha256: String },
+    /// Fetched configuration failed parsing, validation, or runtime initialization; last-known-good retained.
+    ValidationFailed { sha256: String, error: String },
+    /// Control plane was unreachable or returned a non-2xx/304 status; last-known-good retained.
+    FetchFailed { error: String },
+}
+
+#[derive(Debug, Clone)]
+struct SyncState {
+    etag: Option<String>,
+    applied_hash: Option<String>,
+    desired_hash: Option<String>,
+    status: RemoteStatus,
+    last_error: Option<String>,
+}
+
+/// Open HTTP remote-configuration pull and heartbeat client.
+pub struct RemoteClient {
+    cfg: RemoteConfig,
+    heartbeat_url: Option<String>,
+    instance_id: String,
+    version: String,
+    client: reqwest::Client,
+    disk_cache: Option<DiskCache>,
+    started_at: Instant,
+    state: RwLock<SyncState>,
+}
+
+impl RemoteClient {
+    /// Construct a new [`RemoteClient`] from [`RemoteConfig`].
+    pub fn new(cfg: RemoteConfig, version: impl Into<String>) -> Result<Self, RemoteError> {
+        let client = build_reqwest_client_with_mtls(cfg.ca_file.as_deref(), cfg.client_cert_file.as_deref(), cfg.client_key_file.as_deref(), 15)
+            .map_err(|err| RemoteError::Tls(err.to_string()))?;
+
+        let heartbeat_url = derive_heartbeat_url(&cfg);
+        let instance_id = cfg
+            .instance_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| "seriesgate-0".to_owned());
+        let disk_cache = cfg.cache_dir.as_deref().map(DiskCache::new);
+
+        Ok(Self {
+            cfg,
+            heartbeat_url,
+            instance_id,
+            version: version.into(),
+            client,
+            disk_cache,
+            started_at: Instant::now(),
+            state: RwLock::new(SyncState { etag: None, applied_hash: None, desired_hash: None, status: RemoteStatus::Healthy, last_error: None }),
+        })
+    }
+
+    pub fn config(&self) -> &RemoteConfig {
+        &self.cfg
+    }
+
+    pub fn heartbeat_url(&self) -> Option<&str> {
+        self.heartbeat_url.as_deref()
+    }
+
+    /// Load a validated last-known-good configuration from disk cache on startup (if configured and present).
+    pub async fn load_cached_startup(&self) -> Option<(String, Config)> {
+        let cache = self.disk_cache.as_ref()?;
+        let cached = match cache.load() {
+            Ok(Some(c)) => c,
+            Ok(None) => return None,
+            Err(err) => {
+                warn!(error = %err, "failed to read remote config disk cache");
+                return None;
+            }
+        };
+        match Config::from_toml_str(&cached.toml) {
+            Ok(mut parsed) => {
+                if parsed.remote.is_none() {
+                    parsed.remote = Some(self.cfg.clone());
+                }
+                let mut guard = self.state.write().await;
+                guard.applied_hash = Some(cached.sha256.clone());
+                guard.desired_hash = Some(cached.sha256.clone());
+                guard.etag = Some(cached.sha256.clone());
+                Some((cached.sha256, parsed))
+            }
+            Err(err) => {
+                warn!(error = %err, "ignoring invalid cached remote config on disk");
+                None
+            }
+        }
+    }
+
+    /// Perform one conditional `GET <remote.url>`, validate in memory, and invoke `apply_fn` on change.
+    ///
+    /// Invalid configurations or control-plane errors NEVER displace the currently running config.
+    pub async fn poll_once<F>(&self, apply_fn: F) -> PollOutcome
+    where
+        F: FnOnce(Config) -> Result<(), String>,
+    {
+        let (etag, applied_hash) = {
+            let guard = self.state.read().await;
+            (guard.etag.clone(), guard.applied_hash.clone())
+        };
+
+        let mut req = self
+            .client
+            .get(&self.cfg.url)
+            .header(header::ACCEPT, "application/toml")
+            .header(header::USER_AGENT, format!("seriesgate/{}", self.version))
+            .header(INSTANCE_HEADER, &self.instance_id);
+
+        if let Some(tok) = self.load_bearer_token() {
+            req = req.bearer_auth(tok.expose_secret());
+        }
+        if let Some(tag) = &etag {
+            req = req.header(header::IF_NONE_MATCH, format!("\"{tag}\""));
+        }
+
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(err) => {
+                let msg = format!("control-plane fetch failed: {err}");
+                self.record_fetch_error(msg.clone()).await;
+                return PollOutcome::FetchFailed { error: msg };
+            }
+        };
+
+        let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+        if status == StatusCode::NOT_MODIFIED {
+            let mut guard = self.state.write().await;
+            if guard.status == RemoteStatus::Degraded {
+                guard.status = RemoteStatus::Healthy;
+                guard.last_error = None;
+            }
+            return PollOutcome::NotModified;
+        }
+        if !status.is_success() {
+            let msg = format!("control plane returned HTTP {status}");
+            self.record_fetch_error(msg.clone()).await;
+            return PollOutcome::FetchFailed { error: msg };
+        }
+
+        let resp_etag = resp.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).map(|s| s.trim().trim_matches('"').to_owned());
+
+        let body = match resp.text().await {
+            Ok(t) => t,
+            Err(err) => {
+                let msg = format!("failed reading remote config body: {err}");
+                self.record_fetch_error(msg.clone()).await;
+                return PollOutcome::FetchFailed { error: msg };
+            }
+        };
+
+        let sha = sha256_hex(body.as_bytes());
+        if applied_hash.as_deref() == Some(sha.as_str()) {
+            let mut guard = self.state.write().await;
+            guard.etag = resp_etag.or(Some(sha));
+            if guard.status != RemoteStatus::Healthy {
+                guard.status = RemoteStatus::Healthy;
+                guard.last_error = None;
+            }
+            return PollOutcome::NotModified;
+        }
+
+        let mut parsed = match Config::from_toml_str(&body) {
+            Ok(c) => c,
+            Err(err) => {
+                let msg = err.to_string();
+                self.record_validation_error(sha.clone(), msg.clone()).await;
+                return PollOutcome::ValidationFailed { sha256: sha, error: msg };
+            }
+        };
+
+        // Preserve bootstrap `[remote]` block if the delivered artifact omits it so we never orphan the proxy.
+        if parsed.remote.is_none() {
+            parsed.remote = Some(self.cfg.clone());
+        }
+
+        if let Err(err) = apply_fn(parsed) {
+            self.record_validation_error(sha.clone(), err.clone()).await;
+            return PollOutcome::ValidationFailed { sha256: sha, error: err };
+        }
+
+        if let Some(cache) = &self.disk_cache
+            && let Err(err) = cache.save(&body, &sha)
+        {
+            warn!(error = %err, "failed to persist remote config to disk cache");
+        }
+
+        {
+            let mut guard = self.state.write().await;
+            guard.applied_hash = Some(sha.clone());
+            guard.desired_hash = Some(sha.clone());
+            guard.etag = resp_etag.or_else(|| Some(sha.clone()));
+            guard.status = RemoteStatus::Healthy;
+            guard.last_error = None;
+        }
+
+        info!(sha256 = %sha, instance_id = %self.instance_id, "applied remote seriesgate configuration");
+        PollOutcome::Applied { sha256: sha }
+    }
+
+    /// Send a status & telemetry heartbeat to the control plane (`POST <heartbeat_url>`).
+    pub async fn send_heartbeat(&self, pools: usize, policies: usize, counters: HeartbeatCounters) -> Result<(), RemoteError> {
+        let Some(url) = &self.heartbeat_url else {
+            return Ok(());
+        };
+
+        let snapshot = self.state.read().await.clone();
+        let payload = HeartbeatPayload {
+            instance_id: self.instance_id.clone(),
+            version: self.version.clone(),
+            applied_hash: snapshot.applied_hash.clone(),
+            desired_hash: snapshot.desired_hash.clone(),
+            status: snapshot.status,
+            last_error: snapshot.last_error,
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            pools,
+            policies,
+            counters,
+        };
+
+        let mut req =
+            self.client.post(url).header(header::USER_AGENT, format!("seriesgate/{}", self.version)).header(INSTANCE_HEADER, &self.instance_id).json(&payload);
+
+        if let Some(hash) = &snapshot.applied_hash {
+            req = req.header(ARTIFACT_HEADER, hash);
+        }
+        if let Some(tok) = self.load_bearer_token() {
+            req = req.bearer_auth(tok.expose_secret());
+        }
+
+        let resp = req.send().await.map_err(|err| RemoteError::Http(err.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(RemoteError::Http(format!("heartbeat endpoint returned HTTP {}", resp.status())));
+        }
+        Ok(())
+    }
+
+    /// Snapshot current applied hash and sync status (useful for tests & diagnostics).
+    pub async fn status_snapshot(&self) -> (Option<String>, RemoteStatus, Option<String>) {
+        let guard = self.state.read().await;
+        (guard.applied_hash.clone(), guard.status, guard.last_error.clone())
+    }
+
+    fn load_bearer_token(&self) -> Option<SecretString> {
+        if let Some(path) = &self.cfg.bearer_token_file
+            && let Ok(raw) = fs::read_to_string(path)
+        {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(SecretString::from(trimmed.to_owned()));
+            }
+        }
+        self.cfg.bearer_token.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|s| SecretString::from(s.to_owned()))
+    }
+
+    async fn record_fetch_error(&self, error: String) {
+        let mut guard = self.state.write().await;
+        guard.status = RemoteStatus::Degraded;
+        guard.last_error = Some(error);
+    }
+
+    async fn record_validation_error(&self, desired_hash: String, error: String) {
+        let mut guard = self.state.write().await;
+        guard.desired_hash = Some(desired_hash);
+        guard.status = RemoteStatus::ReloadFailed;
+        guard.last_error = Some(error);
+    }
+}
