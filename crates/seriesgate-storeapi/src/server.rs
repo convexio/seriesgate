@@ -401,6 +401,14 @@ async fn handle_series(client: &H2Client, upstream_base: &str, raw_body: Bytes, 
             }
         }
 
+        if fb.has_trailing_bytes() {
+            let mut t = HeaderMap::new();
+            t.insert(HeaderName::from_static("grpc-status"), HeaderValue::from_static("13"));
+            t.insert(HeaderName::from_static("grpc-message"), HeaderValue::from_static("truncated trailing gRPC frame from upstream"));
+            let _ = tx.send(Frame::trailers(t)).await;
+            return;
+        }
+
         let trailers = final_trailers.unwrap_or_else(|| {
             let mut t = HeaderMap::new();
             t.insert(HeaderName::from_static("grpc-status"), HeaderValue::from_static("0"));

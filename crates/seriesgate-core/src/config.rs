@@ -426,6 +426,23 @@ pub struct BackfeedConfig {
     pub default_tenant: Option<String>,
     #[serde(default)]
     pub routes: Vec<BackfeedRoute>,
+    /// Synthesize Prometheus-compatible `ALERTS_FOR_STATE` time series from accepted
+    /// `GRAFANA_ALERTS` / `ALERTS` state transitions (first-seen firing Unix epoch seconds).
+    #[serde(default)]
+    pub synthesize_alerts_for_state: bool,
+    /// TTL for cached `ALERTS_FOR_STATE` first-seen firing timestamps (defaults to `24h`).
+    #[serde(default)]
+    pub alerts_for_state_ttl: Option<PromDuration>,
+}
+
+/// Default TTL for synthetic `ALERTS_FOR_STATE` state tracking (`24h`).
+pub const DEFAULT_ALERTS_FOR_STATE_TTL_SECS: u64 = 86_400;
+
+impl BackfeedConfig {
+    /// Effective TTL for synthetic `ALERTS_FOR_STATE` first-seen timestamps (`24h` when unset).
+    pub fn effective_alerts_for_state_ttl(&self) -> PromDuration {
+        self.alerts_for_state_ttl.unwrap_or_else(|| PromDuration::from_secs(DEFAULT_ALERTS_FOR_STATE_TTL_SECS))
+    }
 }
 
 impl Default for BackfeedConfig {
@@ -444,6 +461,8 @@ impl Default for BackfeedConfig {
             tenant_header: default_tenant_header(),
             default_tenant: None,
             routes: Vec::new(),
+            synthesize_alerts_for_state: false,
+            alerts_for_state_ttl: None,
         }
     }
 }
@@ -728,6 +747,11 @@ impl Config {
                     return Err(ConfigError::Validation(format!("backfeed.routes[{idx}].tenant must not be empty")));
                 }
                 parse_matcher_map(&route.match_labels)?;
+            }
+            if let Some(ttl) = self.backfeed.alerts_for_state_ttl
+                && ttl.is_zero()
+            {
+                return Err(ConfigError::Validation("backfeed.alerts_for_state_ttl must be greater than zero".to_owned()));
             }
         }
 
