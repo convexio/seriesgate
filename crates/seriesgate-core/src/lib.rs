@@ -1,122 +1,199 @@
-//! Core configuration schema, policy model, and validation for Seriesgate.
+//! Core configuration schema, DNF LBAC policy engine, and route classifier for Seriesgate.
 //!
-//! This crate intentionally stays pure and runtime-free so external control planes
+//! This crate intentionally stays pure and network-free so external control planes
 //! (such as Strataplane) can validate rendered Seriesgate configurations offline.
 
-use std::collections::BTreeMap;
+pub mod config;
+pub mod dnf;
+pub mod duration;
+pub mod matcher;
+pub mod routing;
 
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
-
-/// Validation error returned when a Seriesgate configuration is malformed.
-#[derive(Debug, Error)]
-pub enum ConfigError {
-    #[error("failed to parse TOML configuration: {0}")]
-    ParseToml(#[from] toml::de::Error),
-
-    #[error("configuration validation failed: {0}")]
-    Validation(String),
-}
-
-/// Top-level Seriesgate configuration document.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Config {
-    /// Listen address for the Prometheus-compatible HTTP proxy (e.g. `0.0.0.0:9090`).
-    #[serde(default = "default_listen")]
-    pub listen: String,
-
-    /// Listen address for Seriesgate self-metrics and health endpoints (e.g. `0.0.0.0:9091`).
-    #[serde(default = "default_metrics_listen")]
-    pub metrics_listen: String,
-
-    /// Named upstream Thanos Query / Query Frontend pools.
-    #[serde(default)]
-    pub pools: BTreeMap<String, PoolConfig>,
-}
-
-/// Upstream query pool configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PoolConfig {
-    /// Base HTTP(S) URL of the upstream Thanos Query Frontend or Query endpoint.
-    pub url: String,
-
-    /// Optional query timeout in seconds for this pool.
-    #[serde(default = "default_pool_timeout_secs")]
-    pub timeout_secs: u64,
-}
-
-fn default_listen() -> String {
-    "0.0.0.0:9090".to_owned()
-}
-
-fn default_metrics_listen() -> String {
-    "0.0.0.0:9091".to_owned()
-}
-
-fn default_pool_timeout_secs() -> u64 {
-    30
-}
-
-impl Config {
-    /// Parse and validate a Seriesgate TOML configuration string.
-    pub fn from_toml_str(input: &str) -> Result<Self, ConfigError> {
-        let cfg: Self = toml::from_str(input)?;
-        cfg.validate()?;
-        Ok(cfg)
-    }
-
-    /// Validate structural invariants on the configuration.
-    pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.listen.trim().is_empty() {
-            return Err(ConfigError::Validation("listen address must not be empty".to_owned()));
-        }
-        if self.metrics_listen.trim().is_empty() {
-            return Err(ConfigError::Validation("metrics_listen address must not be empty".to_owned()));
-        }
-        for (name, pool) in &self.pools {
-            if name.trim().is_empty() {
-                return Err(ConfigError::Validation("pool name must not be empty".to_owned()));
-            }
-            if !(pool.url.starts_with("http://") || pool.url.starts_with("https://")) {
-                return Err(ConfigError::Validation(format!("pool '{name}' url must start with http:// or https://")));
-            }
-            if pool.timeout_secs == 0 {
-                return Err(ConfigError::Validation(format!("pool '{name}' timeout_secs must be greater than zero")));
-            }
-        }
-        Ok(())
-    }
-}
+pub use config::{
+    AccessPolicy, AlertingAuthConfig, AuthConfig, AuthMode, BackfeedConfig, BackfeedDedupMode, BackfeedRoute, Config, ConfigError, GuardrailsConfig,
+    LdapConfig, LdapSchema, OidcConfig, PoolConfig, RemoteConfig, ResolvedAccess, RoutePredicate, RouteRule, TrustedHeaderConfig,
+};
+pub use dnf::{ConjunctiveClause, DnfPolicy, PruneOutcome};
+pub use duration::{DurationError, PromDuration};
+pub use matcher::{CompiledMatcher, LabelMatcher, MatchOp, MatcherError};
+pub use routing::{CallerClass, EndpointKind, QueryContext, RouteError, classify_route};
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn parses_valid_minimal_config() {
-        let raw = r#"
+    const FULL_EXAMPLE: &str = r#"
 listen = "127.0.0.1:9090"
+metrics_listen = "127.0.0.1:9091"
+
+[auth]
+mode = "oidc_or_trusted_header"
+
+[auth.oidc]
+jwks_url = "https://idp.example.internal/realms/main/protocol/openid-connect/certs"
+issuer = "https://idp.example.internal/realms/main"
+audience = "grafana"
+
+[ldap]
+url = "ldaps://ldap.example.internal:636"
+bind_dn = "cn=seriesgate-ro,ou=service,dc=example,dc=org"
+bind_password = "@{secret:ldap_bind_password}"
+schema = "edirectory"
+user_base_dn = "ou=users,dc=example,dc=org"
+user_filter = "(cn={username})"
+group_attr = "groupMembership"
+cache_ttl = "2m"
 
 [pools.operational]
 url = "http://thanos-qfe-ops.example.internal:9090"
-timeout_secs = 15
+timeout = "15s"
+max_source_resolution = "0s"
+partial_response = false
+
+[pools.alerting]
+url = "http://thanos-qfe-alert.example.internal:9090"
+timeout = "10s"
+max_source_resolution = "0s"
+partial_response = false
 
 [pools.analytical]
 url = "http://thanos-qfe-ana.example.internal:9090"
-timeout_secs = 120
+timeout = "2m"
+max_source_resolution = "auto"
+partial_response = true
+
+[[routes]]
+name = "alert-evals"
+when = { caller = "alerting" }
+pool = "alerting"
+
+[[routes]]
+name = "recent-operational"
+when = { max_age = "9d", max_span = "24h" }
+pool = "operational"
+
+[[routes]]
+name = "analytical-default"
+when = {}
+pool = "analytical"
+
+[[policies]]
+name = "platform-admin"
+groups = ["cn=g-obs-admin,ou=groups,dc=example,dc=org"]
+allow = [{}]
+admin_endpoints = true
+
+[[policies]]
+name = "billing-team"
+groups = ["cn=g-billing,ou=groups,dc=example,dc=org"]
+folders = ["Billing"]
+allow = [
+  { env = "prod", app = "billing" },
+  { env = "nonprod", app = "billing" },
+]
+deny = { __name__ = "!~internal_secret_.*" }
+
+[backfeed]
+enabled = true
+allowed_metrics = ["GRAFANA_ALERTS", "ALERTS", "record:.*"]
+replica_label = "rule_replica"
+tenant_header = "X-Scope-OrgID"
+
+[[backfeed.routes]]
+match = { severity = "critical" }
+receive_url = "http://thanos-receive-high.example.internal:19291/api/v1/receive"
+tenant = "grafana_alerts_1y_crit_high"
+
+[[backfeed.routes]]
+match = {}
+receive_url = "http://thanos-receive-med.example.internal:19291/api/v1/receive"
+tenant = "grafana_alerts_180d_crit_med"
 "#;
-        let cfg = Config::from_toml_str(raw).expect("valid config should parse");
-        assert_eq!(cfg.pools.len(), 2);
-        assert_eq!(cfg.pools["operational"].timeout_secs, 15);
+
+    #[test]
+    fn parses_full_enterprise_config_and_routes() {
+        let cfg = Config::from_toml_str(FULL_EXAMPLE).expect("full config must parse cleanly");
+        assert_eq!(cfg.pools.len(), 3);
+        assert_eq!(cfg.routes.len(), 3);
+        assert_eq!(cfg.policies.len(), 2);
+
+        let now = 1_700_000_000_000i64;
+        // Operational query (2h window ending now) -> operational pool
+        let ops_ctx = QueryContext {
+            caller: CallerClass::Interactive,
+            endpoint: EndpointKind::QueryRange,
+            now_ms: now,
+            effective_min_ms: now - 2 * 3_600_000,
+            effective_max_ms: now,
+            tenants: vec![],
+        };
+        assert_eq!(classify_route(&cfg, &ops_ctx).unwrap().pool, "operational");
+
+        // Analytical query (30d window) -> analytical pool
+        let ana_ctx = QueryContext {
+            caller: CallerClass::Interactive,
+            endpoint: EndpointKind::QueryRange,
+            now_ms: now,
+            effective_min_ms: now - 30 * 86_400_000,
+            effective_max_ms: now,
+            tenants: vec![],
+        };
+        assert_eq!(classify_route(&cfg, &ana_ctx).unwrap().pool, "analytical");
+
+        // Alerting query -> dedicated alerting pool
+        let alert_ctx = QueryContext {
+            caller: CallerClass::Alerting,
+            endpoint: EndpointKind::Query,
+            now_ms: now,
+            effective_min_ms: now - 300_000,
+            effective_max_ms: now,
+            tenants: vec![],
+        };
+        assert_eq!(classify_route(&cfg, &alert_ctx).unwrap().pool, "alerting");
     }
 
     #[test]
-    fn rejects_invalid_pool_url() {
-        let raw = r#"
-[pools.bad]
-url = "ftp://invalid.example.internal"
+    fn resolves_group_and_folder_access_with_dnf_simplification() {
+        let cfg = Config::from_toml_str(FULL_EXAMPLE).unwrap();
+
+        let access = cfg.resolve_access_for_groups(&["cn=g-billing,ou=groups,dc=example,dc=org".to_owned()]).unwrap();
+        assert!(!access.admin_endpoints);
+        assert_eq!(access.dnf.clauses().len(), 1);
+        assert_eq!(access.dnf.clauses()[0].to_promql_selector(), r#"{__name__!~"internal_secret_.*", app="billing", env=~"nonprod|prod"}"#);
+
+        let folder_access = cfg.resolve_access_for_folder("Billing").unwrap();
+        assert_eq!(folder_access.dnf.canonical_hash(), access.dnf.canonical_hash());
+
+        let unknown = cfg.resolve_access_for_groups(&["cn=g-none".to_owned()]).unwrap();
+        assert!(unknown.dnf.is_deny_all());
+        assert_eq!(unknown.dnf.canonical_hash(), "lbac-denyall");
+    }
+
+    #[test]
+    fn rejects_route_pointing_to_unknown_pool() {
+        let bad = r#"
+[pools.ops]
+url = "http://ops.example.internal:9090"
+
+[[routes]]
+name = "broken"
+pool = "missing"
 "#;
-        let err = Config::from_toml_str(raw).expect_err("invalid scheme must fail validation");
-        assert!(err.to_string().contains("http:// or https://"));
+        let err = Config::from_toml_str(bad).expect_err("unknown pool must fail");
+        assert!(err.to_string().contains("unknown pool 'missing'"));
+    }
+
+    #[test]
+    fn rejects_backfeed_without_allowed_metrics() {
+        let bad = r#"
+[backfeed]
+enabled = true
+
+[[backfeed.routes]]
+receive_url = "http://recv.example.internal:19291/api/v1/receive"
+tenant = "alerts"
+"#;
+        let err = Config::from_toml_str(bad).expect_err("empty allowed_metrics must fail");
+        assert!(err.to_string().contains("allowed_metrics"));
     }
 }

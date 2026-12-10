@@ -2,7 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use serde::Serialize;
 use seriesgate_core::Config;
 
 #[derive(Debug, Parser)]
@@ -12,6 +13,12 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum OutputFormat {
+    Text,
+    Json,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Validate a Seriesgate TOML configuration file and exit.
@@ -19,8 +26,11 @@ enum Command {
         /// Path to the TOML configuration file.
         #[arg(short, long)]
         config: PathBuf,
+        /// Output format (`text` or `json`).
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
     },
-    /// Run the Seriesgate HTTP proxy (implementation begins in Phase 1).
+    /// Run the Seriesgate HTTP proxy (wired in PR 4).
     Serve {
         /// Path to the TOML configuration file.
         #[arg(short, long)]
@@ -28,12 +38,46 @@ enum Command {
     },
 }
 
+#[derive(Serialize)]
+struct CheckSummary {
+    status: &'static str,
+    listen: String,
+    metrics_listen: String,
+    pools: usize,
+    routes: usize,
+    policies: usize,
+    ldap_enabled: bool,
+    backfeed_enabled: bool,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Command::CheckConfig { config } => match load_config(&config) {
+        Command::CheckConfig { config, format } => match load_config(&config) {
             Ok(cfg) => {
-                println!("ok: {} pool(s) configured (listen={})", cfg.pools.len(), cfg.listen);
+                let summary = CheckSummary {
+                    status: "ok",
+                    listen: cfg.listen,
+                    metrics_listen: cfg.metrics_listen,
+                    pools: cfg.pools.len(),
+                    routes: cfg.routes.len(),
+                    policies: cfg.policies.len(),
+                    ldap_enabled: cfg.ldap.is_some(),
+                    backfeed_enabled: cfg.backfeed.enabled,
+                };
+                match format {
+                    OutputFormat::Text => println!(
+                        "ok: {} pool(s), {} route(s), {} policy(ies) (listen={}, ldap={}, backfeed={})",
+                        summary.pools, summary.routes, summary.policies, summary.listen, summary.ldap_enabled, summary.backfeed_enabled
+                    ),
+                    OutputFormat::Json => match serde_json::to_string_pretty(&summary) {
+                        Ok(json) => println!("{json}"),
+                        Err(err) => {
+                            eprintln!("error: failed to serialize summary: {err}");
+                            return ExitCode::FAILURE;
+                        }
+                    },
+                }
                 ExitCode::SUCCESS
             }
             Err(msg) => {
@@ -43,7 +87,7 @@ fn main() -> ExitCode {
         },
         Command::Serve { config } => match load_config(&config) {
             Ok(_) => {
-                eprintln!("seriesgate serve is scheduled for Phase 1; see docs/roadmap.md");
+                eprintln!("seriesgate serve HTTP runtime will be wired in PR 4; see docs/roadmap.md");
                 ExitCode::FAILURE
             }
             Err(msg) => {
