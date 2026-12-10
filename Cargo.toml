@@ -23,6 +23,8 @@ bytes = "1"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 hex = "0.4.3"
 http = "1"
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "http2"] }
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-aws-lc-rs"] }
 moka = { version = "0.12.16", features = ["future", "sync"] }
@@ -41,6 +43,7 @@ sha2 = "0.11.3"
 snap = "1.1.2"
 thiserror = "2"
 tokio = { version = "1.54.1", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "logging", "tls12"] }
 toml = "1.1"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"

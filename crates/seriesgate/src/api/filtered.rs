@@ -4,20 +4,21 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use seriesgate_core::{DnfPolicy, EndpointKind, QueryContext, classify_route};
+use seriesgate_identity::PeerIdentity;
 
 use crate::api::{authenticate_and_resolve, empty_object_response, endpoint_label, extract_policy_tenants, prom_error, send_to_pool, upstream_to_response};
 use crate::params::{ParamMap, now_unix_ms};
 use crate::state::AppState;
 
-pub async fn handle_metadata(State(state): State<Arc<AppState>>, uri: Uri, headers: HeaderMap) -> Response {
+pub async fn handle_metadata(State(state): State<Arc<AppState>>, peer: Option<Extension<PeerIdentity>>, uri: Uri, headers: HeaderMap) -> Response {
     let started = Instant::now();
     let runtime = state.runtime();
-    let caller = match authenticate_and_resolve(&state, &runtime, &headers).await {
+    let caller = match authenticate_and_resolve(&state, &runtime, &headers, peer.as_deref()).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
@@ -76,10 +77,10 @@ pub async fn handle_metadata(State(state): State<Arc<AppState>>, uri: Uri, heade
     (upstream.status, [(header::CONTENT_TYPE, "application/json")], payload.to_string()).into_response()
 }
 
-pub async fn handle_alerts(State(state): State<Arc<AppState>>, uri: Uri, headers: HeaderMap) -> Response {
+pub async fn handle_alerts(State(state): State<Arc<AppState>>, peer: Option<Extension<PeerIdentity>>, uri: Uri, headers: HeaderMap) -> Response {
     let started = Instant::now();
     let runtime = state.runtime();
-    let caller = match authenticate_and_resolve(&state, &runtime, &headers).await {
+    let caller = match authenticate_and_resolve(&state, &runtime, &headers, peer.as_deref()).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };
@@ -135,10 +136,10 @@ pub async fn handle_alerts(State(state): State<Arc<AppState>>, uri: Uri, headers
     (upstream.status, [(header::CONTENT_TYPE, "application/json")], payload.to_string()).into_response()
 }
 
-pub async fn handle_rules(State(state): State<Arc<AppState>>, uri: Uri, headers: HeaderMap) -> Response {
+pub async fn handle_rules(State(state): State<Arc<AppState>>, peer: Option<Extension<PeerIdentity>>, uri: Uri, headers: HeaderMap) -> Response {
     let started = Instant::now();
     let runtime = state.runtime();
-    let caller = match authenticate_and_resolve(&state, &runtime, &headers).await {
+    let caller = match authenticate_and_resolve(&state, &runtime, &headers, peer.as_deref()).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };

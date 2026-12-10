@@ -4,10 +4,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
 use seriesgate_core::{EndpointKind, QueryContext, classify_route};
+use seriesgate_identity::PeerIdentity;
 use seriesgate_promql::{EnforceOptions, PromqlError, analyze_promql, enforce_promql};
 
 use crate::api::{
@@ -19,20 +20,42 @@ use crate::state::AppState;
 
 const DEFAULT_LOOKBACK_DELTA_MS: i64 = 300_000;
 
-pub async fn handle_query(State(state): State<Arc<AppState>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
-    handle_promql_endpoint(state, method, uri, headers, body, EndpointKind::Query, "/api/v1/query").await
+pub async fn handle_query(
+    State(state): State<Arc<AppState>>,
+    peer: Option<Extension<PeerIdentity>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle_promql_endpoint(state, peer.map(|Extension(p)| p), method, uri, headers, body, EndpointKind::Query, "/api/v1/query").await
 }
 
-pub async fn handle_query_range(State(state): State<Arc<AppState>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
-    handle_promql_endpoint(state, method, uri, headers, body, EndpointKind::QueryRange, "/api/v1/query_range").await
+pub async fn handle_query_range(
+    State(state): State<Arc<AppState>>,
+    peer: Option<Extension<PeerIdentity>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle_promql_endpoint(state, peer.map(|Extension(p)| p), method, uri, headers, body, EndpointKind::QueryRange, "/api/v1/query_range").await
 }
 
-pub async fn handle_query_exemplars(State(state): State<Arc<AppState>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
-    handle_promql_endpoint(state, method, uri, headers, body, EndpointKind::QueryExemplars, "/api/v1/query_exemplars").await
+pub async fn handle_query_exemplars(
+    State(state): State<Arc<AppState>>,
+    peer: Option<Extension<PeerIdentity>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle_promql_endpoint(state, peer.map(|Extension(p)| p), method, uri, headers, body, EndpointKind::QueryExemplars, "/api/v1/query_exemplars").await
 }
 
 async fn handle_promql_endpoint(
     state: Arc<AppState>,
+    peer: Option<PeerIdentity>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -43,7 +66,7 @@ async fn handle_promql_endpoint(
     let started = Instant::now();
     let runtime = state.runtime();
 
-    let caller = match authenticate_and_resolve(&state, &runtime, &headers).await {
+    let caller = match authenticate_and_resolve(&state, &runtime, &headers, peer.as_ref()).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };

@@ -34,6 +34,10 @@ pub struct Config {
     #[serde(default = "default_metrics_listen")]
     pub metrics_listen: String,
 
+    /// Optional inbound TLS / mTLS server configuration for the proxy listener.
+    #[serde(default)]
+    pub tls: Option<ServerTlsConfig>,
+
     /// Authentication settings for interactive users and Grafana alerting.
     #[serde(default)]
     pub auth: AuthConfig,
@@ -69,6 +73,21 @@ pub struct Config {
     /// Optional remote-configuration pull and heartbeat settings (Phase 2).
     #[serde(default)]
     pub remote: Option<RemoteConfig>,
+}
+
+/// Optional inbound TLS / mTLS server configuration for the proxy HTTP listener.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerTlsConfig {
+    /// Path to PEM-encoded server certificate chain.
+    pub cert_file: String,
+    /// Path to PEM-encoded server private key (PKCS#8, RSA, or EC).
+    pub key_file: String,
+    /// Optional PEM-encoded client CA bundle for mTLS verification.
+    #[serde(default)]
+    pub client_ca_file: Option<String>,
+    /// Require a verified client certificate on every TLS connection (requires `client_ca_file`).
+    #[serde(default)]
+    pub require_client_cert: bool,
 }
 
 /// Supported interactive caller authentication modes.
@@ -452,6 +471,15 @@ impl Config {
         }
         if self.metrics_listen.trim().is_empty() {
             return Err(ConfigError::Validation("metrics_listen address must not be empty".to_owned()));
+        }
+
+        if let Some(tls) = &self.tls {
+            if tls.cert_file.trim().is_empty() || tls.key_file.trim().is_empty() {
+                return Err(ConfigError::Validation("tls.cert_file and tls.key_file must not be empty".to_owned()));
+            }
+            if tls.require_client_cert && tls.client_ca_file.as_deref().is_none_or(|p| p.trim().is_empty()) {
+                return Err(ConfigError::Validation("tls.require_client_cert = true requires tls.client_ca_file".to_owned()));
+            }
         }
 
         // Validate auth config.

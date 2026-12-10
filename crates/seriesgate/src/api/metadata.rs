@@ -4,26 +4,42 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
 use seriesgate_core::{EndpointKind, QueryContext, classify_route};
+use seriesgate_identity::PeerIdentity;
 use seriesgate_promql::{PromqlError, enforce_match_params};
 
 use crate::api::{authenticate_and_resolve, empty_array_response, endpoint_label, extract_policy_tenants, prom_error, send_to_pool, upstream_to_response};
 use crate::params::{ParamMap, format_unix_secs, now_unix_ms, parse_prom_timestamp_ms};
 use crate::state::AppState;
 
-pub async fn handle_series(State(state): State<Arc<AppState>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
-    handle_match_endpoint(state, method, uri, headers, body, EndpointKind::Series, "/api/v1/series").await
+pub async fn handle_series(
+    State(state): State<Arc<AppState>>,
+    peer: Option<Extension<PeerIdentity>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle_match_endpoint(state, peer.map(|Extension(p)| p), method, uri, headers, body, EndpointKind::Series, "/api/v1/series").await
 }
 
-pub async fn handle_labels(State(state): State<Arc<AppState>>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
-    handle_match_endpoint(state, method, uri, headers, body, EndpointKind::Labels, "/api/v1/labels").await
+pub async fn handle_labels(
+    State(state): State<Arc<AppState>>,
+    peer: Option<Extension<PeerIdentity>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle_match_endpoint(state, peer.map(|Extension(p)| p), method, uri, headers, body, EndpointKind::Labels, "/api/v1/labels").await
 }
 
 pub async fn handle_label_values(
     State(state): State<Arc<AppState>>,
+    peer: Option<Extension<PeerIdentity>>,
     Path(label_name): Path<String>,
     method: Method,
     uri: Uri,
@@ -34,11 +50,12 @@ pub async fn handle_label_values(
         return prom_error(StatusCode::BAD_REQUEST, "bad_data", format!("invalid label name '{label_name}'"));
     }
     let path = format!("/api/v1/label/{label_name}/values");
-    handle_match_endpoint(state, method, uri, headers, body, EndpointKind::LabelValues, &path).await
+    handle_match_endpoint(state, peer.map(|Extension(p)| p), method, uri, headers, body, EndpointKind::LabelValues, &path).await
 }
 
 async fn handle_match_endpoint(
     state: Arc<AppState>,
+    peer: Option<PeerIdentity>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -49,7 +66,7 @@ async fn handle_match_endpoint(
     let started = Instant::now();
     let runtime = state.runtime();
 
-    let caller = match authenticate_and_resolve(&state, &runtime, &headers).await {
+    let caller = match authenticate_and_resolve(&state, &runtime, &headers, peer.as_ref()).await {
         Ok(c) => c,
         Err(resp) => return resp,
     };

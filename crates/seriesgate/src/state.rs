@@ -23,8 +23,9 @@ pub struct RuntimeState {
 }
 
 impl RuntimeState {
-    /// Build runtime state from a validated [`Config`], initializing LDAPS resolver if configured.
-    pub fn from_config(config: Config) -> Result<Self, String> {
+    /// Build runtime state from a validated [`Config`], resolving secret references and initializing LDAPS if configured.
+    pub fn from_config(mut config: Config) -> Result<Self, String> {
+        config.resolve_secrets().map_err(|err| err.to_string())?;
         let group_resolver: Arc<dyn GroupResolver> = match &config.ldap {
             Some(ldap_cfg) => Arc::new(LdapGroupResolver::new(ldap_cfg.clone()).map_err(|err| err.to_string())?),
             None => Arc::new(NoopGroupResolver),
@@ -33,7 +34,8 @@ impl RuntimeState {
     }
 
     /// Build runtime state with a caller-supplied [`GroupResolver`] (useful for deterministic tests).
-    pub fn from_config_with_resolver(config: Config, group_resolver: Arc<dyn GroupResolver>) -> Result<Self, String> {
+    pub fn from_config_with_resolver(mut config: Config, group_resolver: Arc<dyn GroupResolver>) -> Result<Self, String> {
+        config.resolve_secrets().map_err(|err| err.to_string())?;
         config.validate().map_err(|err| err.to_string())?;
         let verifier = CallerVerifier::from_config(config.auth.clone(), &config.backfeed).map_err(|err| err.to_string())?;
 

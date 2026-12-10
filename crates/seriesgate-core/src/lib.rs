@@ -8,15 +8,17 @@ pub mod dnf;
 pub mod duration;
 pub mod matcher;
 pub mod routing;
+pub mod secrets;
 
 pub use config::{
     AccessPolicy, AlertingAuthConfig, AuthConfig, AuthMode, BackfeedConfig, BackfeedDedupMode, BackfeedRoute, Config, ConfigError, GuardrailsConfig,
-    LdapConfig, LdapSchema, OidcConfig, PoolConfig, RemoteConfig, ResolvedAccess, RoutePredicate, RouteRule, TrustedHeaderConfig,
+    LdapConfig, LdapSchema, OidcConfig, PoolConfig, RemoteConfig, ResolvedAccess, RoutePredicate, RouteRule, ServerTlsConfig, TrustedHeaderConfig,
 };
 pub use dnf::{ConjunctiveClause, DnfPolicy, PruneOutcome};
 pub use duration::{DurationError, PromDuration};
 pub use matcher::{CompiledMatcher, LabelMatcher, MatchOp, MatcherError};
 pub use routing::{CallerClass, EndpointKind, QueryContext, RouteError, classify_route};
+pub use secrets::resolve_secret_value;
 
 #[cfg(test)]
 mod tests {

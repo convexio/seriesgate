@@ -8,7 +8,8 @@ use seriesgate::api::proxy_router;
 use seriesgate::explain::{ExplainRequest, explain_query, format_explain_text};
 use seriesgate::metrics::metrics_router;
 use seriesgate::state::{AppState, RuntimeState, load_config_file};
-use seriesgate_core::{CallerClass, EndpointKind, RemoteConfig};
+use seriesgate::tls_server::serve_tls;
+use seriesgate_core::{CallerClass, EndpointKind, RemoteConfig, ServerTlsConfig};
 use seriesgate_remote::{PollOutcome, RemoteClient};
 use tokio::net::TcpListener;
 use tracing::{error, info, warn};
@@ -66,6 +67,9 @@ enum Command {
         /// Path to the TOML configuration file.
         #[arg(short, long)]
         config: PathBuf,
+        /// Also resolve `file://...` and `${ENV_VAR}` secret references.
+        #[arg(long)]
+        resolve_secrets: bool,
         /// Output format (`text` or `json`).
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
@@ -132,7 +136,7 @@ struct CheckSummary {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Command::CheckConfig { config, format } => run_check_config(&config, format),
+        Command::CheckConfig { config, resolve_secrets, format } => run_check_config(&config, resolve_secrets, format),
         Command::Explain { config, caller, groups, folder, endpoint, query, start, end, step, lookback_delta, now, format } => {
             let req = ExplainRequest { caller: caller.into(), groups, folder, endpoint: endpoint.into(), query, start, end, step, lookback_delta, now };
             run_explain(&config, &req, format)
@@ -141,9 +145,13 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_check_config(path: &Path, format: OutputFormat) -> ExitCode {
+fn run_check_config(path: &Path, resolve_secrets: bool, format: OutputFormat) -> ExitCode {
     match load_config_file(path) {
-        Ok(cfg) => {
+        Ok(mut cfg) => {
+            if resolve_secrets && let Err(err) = cfg.resolve_secrets() {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
             let summary = CheckSummary {
                 status: "ok",
                 listen: cfg.listen,
@@ -219,6 +227,7 @@ fn run_serve(config_path: PathBuf) -> ExitCode {
     let listen_addr = cfg.listen.clone();
     let metrics_addr = cfg.metrics_listen.clone();
     let remote_cfg = cfg.remote.clone();
+    let tls_cfg = cfg.tls.clone();
 
     let runtime = match RuntimeState::from_config(cfg) {
         Ok(r) => r,
@@ -236,7 +245,7 @@ fn run_serve(config_path: PathBuf) -> ExitCode {
         }
     };
 
-    match rt.block_on(serve_async(Arc::new(AppState::new(runtime, Some(config_path))), listen_addr, metrics_addr, remote_cfg)) {
+    match rt.block_on(serve_async(Arc::new(AppState::new(runtime, Some(config_path))), listen_addr, metrics_addr, remote_cfg, tls_cfg)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             error!(error = %err, "seriesgate server exited with error");
@@ -245,11 +254,17 @@ fn run_serve(config_path: PathBuf) -> ExitCode {
     }
 }
 
-async fn serve_async(state: Arc<AppState>, listen_addr: String, metrics_addr: String, remote_cfg: Option<RemoteConfig>) -> Result<(), String> {
+async fn serve_async(
+    state: Arc<AppState>,
+    listen_addr: String,
+    metrics_addr: String,
+    remote_cfg: Option<RemoteConfig>,
+    tls_cfg: Option<ServerTlsConfig>,
+) -> Result<(), String> {
     let proxy_listener = TcpListener::bind(&listen_addr).await.map_err(|err| format!("failed to bind {listen_addr}: {err}"))?;
     let metrics_listener = TcpListener::bind(&metrics_addr).await.map_err(|err| format!("failed to bind {metrics_addr}: {err}"))?;
 
-    info!(listen = %listen_addr, metrics_listen = %metrics_addr, "seriesgate listening");
+    info!(listen = %listen_addr, metrics_listen = %metrics_addr, tls = tls_cfg.is_some(), "seriesgate listening");
 
     // Optional Phase 2 open HTTP remote-config pull & heartbeat loops.
     if let Some(rcfg) = remote_cfg {
@@ -324,10 +339,16 @@ async fn serve_async(state: Arc<AppState>, listen_addr: String, metrics_addr: St
     let proxy_app = proxy_router(Arc::clone(&state));
     let metrics_app = metrics_router(state);
 
-    let proxy_srv = axum::serve(proxy_listener, proxy_app).with_graceful_shutdown(shutdown_signal());
-    let metrics_srv = axum::serve(metrics_listener, metrics_app).with_graceful_shutdown(shutdown_signal());
+    let metrics_srv = async { axum::serve(metrics_listener, metrics_app).with_graceful_shutdown(shutdown_signal()).await.map_err(|err| err.to_string()) };
+    let proxy_srv = async {
+        if let Some(tls) = &tls_cfg {
+            serve_tls(proxy_listener, proxy_app, tls, shutdown_signal()).await
+        } else {
+            axum::serve(proxy_listener, proxy_app).with_graceful_shutdown(shutdown_signal()).await.map_err(|err| err.to_string())
+        }
+    };
 
-    tokio::try_join!(proxy_srv, metrics_srv).map_err(|err| err.to_string())?;
+    tokio::try_join!(proxy_srv, metrics_srv)?;
     info!("seriesgate shut down cleanly");
     Ok(())
 }
