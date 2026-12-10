@@ -5,9 +5,9 @@ use std::time::Instant;
 
 use axum::body::Bytes;
 use axum::extract::{Extension, State};
-use axum::http::{HeaderMap, Method, StatusCode, Uri};
-use axum::response::Response;
-use seriesgate_core::{EndpointKind, QueryContext, classify_route};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use seriesgate_core::{EndpointKind, QueryContext, RoutePredicate, RouteRule, classify_route};
 use seriesgate_identity::PeerIdentity;
 use seriesgate_promql::{EnforceOptions, PromqlError, analyze_promql, enforce_promql};
 
@@ -16,6 +16,7 @@ use crate::api::{
     upstream_to_response,
 };
 use crate::params::{ParamMap, now_unix_ms, parse_prom_duration_ms, parse_prom_timestamp_ms};
+use crate::split::{format_prom_ts_ms, plan_range_split, stitch_matrix_responses};
 use crate::state::AppState;
 
 const DEFAULT_LOOKBACK_DELTA_MS: i64 = 300_000;
@@ -85,6 +86,7 @@ async fn handle_promql_endpoint(
         None => DEFAULT_LOOKBACK_DELTA_MS,
     };
 
+    let mut range_step_ms = 0u64;
     let (q_start_ms, q_end_ms) = match endpoint {
         EndpointKind::Query => {
             let t = match params.get_first("time") {
@@ -116,6 +118,7 @@ async fn handle_promql_endpoint(
                 Some(Err(err)) => return prom_error(StatusCode::BAD_REQUEST, "bad_data", format!("invalid step: {err}")),
                 None => return prom_error(StatusCode::BAD_REQUEST, "bad_data", "missing required 'step' parameter"),
             };
+            range_step_ms = step_ms;
 
             let max_points = runtime.config.guardrails.max_query_points;
             if max_points > 0 {
@@ -199,6 +202,72 @@ async fn handle_promql_endpoint(
         effective_max_ms: window.max_time_ms,
         tenants: extract_policy_tenants(&caller.access.dnf),
     };
+
+    // Cross-tier range-query splitting & matrix stitching when spanning the hot/cold retention boundary.
+    if let Some(plan) = plan_range_split(&runtime.config, caller.caller_class, endpoint, q_start_ms, q_end_ms, range_step_ms, now_ms, &window) {
+        let mut cold_params = params.clone();
+        cold_params.set_single("start", format_prom_ts_ms(plan.cold_start_ms));
+        cold_params.set_single("end", format_prom_ts_ms(plan.cold_end_ms));
+
+        let mut hot_params = params;
+        hot_params.set_single("start", format_prom_ts_ms(plan.hot_start_ms));
+        hot_params.set_single("end", format_prom_ts_ms(plan.hot_end_ms));
+
+        let cold_route = RouteRule { name: "split:cold".to_owned(), when: RoutePredicate::default(), pool: plan.cold_pool.clone() };
+        let hot_route = RouteRule { name: "split:hot".to_owned(), when: RoutePredicate::default(), pool: plan.hot_pool.clone() };
+
+        let (cold_res, hot_res) = tokio::join!(
+            send_to_pool(
+                &state,
+                &runtime,
+                &method,
+                path,
+                cold_params,
+                endpoint,
+                &cold_route,
+                &caller,
+                ctx.effective_age_ms(),
+                ctx.effective_span_ms(),
+                started
+            ),
+            send_to_pool(&state, &runtime, &method, path, hot_params, endpoint, &hot_route, &caller, ctx.effective_age_ms(), ctx.effective_span_ms(), started),
+        );
+
+        let cold_resp = match cold_res {
+            Ok(r) if r.status.is_success() => r,
+            Ok(r) => {
+                state.metrics.inc_split_query("error");
+                return upstream_to_response(r);
+            }
+            Err(resp) => {
+                state.metrics.inc_split_query("error");
+                return resp;
+            }
+        };
+        let hot_resp = match hot_res {
+            Ok(r) if r.status.is_success() => r,
+            Ok(r) => {
+                state.metrics.inc_split_query("error");
+                return upstream_to_response(r);
+            }
+            Err(resp) => {
+                state.metrics.inc_split_query("error");
+                return resp;
+            }
+        };
+
+        return match stitch_matrix_responses(&cold_resp.body, &hot_resp.body) {
+            Ok(stitched) => {
+                state.metrics.inc_split_query("ok");
+                (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], stitched).into_response()
+            }
+            Err(err) => {
+                state.metrics.inc_split_query("error");
+                prom_error(StatusCode::BAD_GATEWAY, "execution", format!("failed stitching split range responses: {err}"))
+            }
+        };
+    }
+
     let route = match classify_route(&runtime.config, &ctx) {
         Ok(r) => r,
         Err(err) => return prom_error(StatusCode::SERVICE_UNAVAILABLE, "execution", err.to_string()),

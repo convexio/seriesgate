@@ -494,3 +494,154 @@ async fn metadata_series_injects_default_lookback_and_metrics_endpoints_work() {
     assert!(report.rewritten_query.as_deref().unwrap().contains(r#"app="billing""#));
     assert!(report.thanos_tenant_hash.starts_with("lbac-"));
 }
+
+#[tokio::test]
+async fn splits_cross_tier_query_range_and_stitches_matrix_responses() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let now_s = now_unix_ms() / 1000;
+    let start_s = now_s - 48 * 3600;
+    let end_s = now_s;
+
+    let ops_captured = Arc::clone(&captured);
+    let ops_app = Router::new().route(
+        "/api/v1/query_range",
+        axum::routing::get(move |uri: Uri, headers: HeaderMap| {
+            let cap = Arc::clone(&ops_captured);
+            async move {
+                cap.lock().unwrap().push(CapturedRequest {
+                    pool: "operational".into(),
+                    method: "GET".into(),
+                    path: uri.path().to_owned(),
+                    query: uri.query().unwrap_or("").to_owned(),
+                    body: String::new(),
+                    thanos_tenant: headers.get("THANOS-TENANT").and_then(|v| v.to_str().ok()).map(ToOwned::to_owned),
+                    scope_org_id: None,
+                    traceparent: None,
+                    tracestate: None,
+                });
+                let body = json!({
+                    "status": "success",
+                    "data": {
+                        "resultType": "matrix",
+                        "result": [{
+                            "metric": { "__name__": "up", "env": "prod", "app": "billing" },
+                            "values": [[end_s - 3600, "1"], [end_s, "2"]]
+                        }]
+                    }
+                });
+                (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], body.to_string())
+            }
+        }),
+    );
+    let ops_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ops_addr = ops_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ops_listener, ops_app).await;
+    });
+
+    let ana_captured = Arc::clone(&captured);
+    let ana_app = Router::new().route(
+        "/api/v1/query_range",
+        axum::routing::get(move |uri: Uri, headers: HeaderMap| {
+            let cap = Arc::clone(&ana_captured);
+            async move {
+                cap.lock().unwrap().push(CapturedRequest {
+                    pool: "analytical".into(),
+                    method: "GET".into(),
+                    path: uri.path().to_owned(),
+                    query: uri.query().unwrap_or("").to_owned(),
+                    body: String::new(),
+                    thanos_tenant: headers.get("THANOS-TENANT").and_then(|v| v.to_str().ok()).map(ToOwned::to_owned),
+                    scope_org_id: None,
+                    traceparent: None,
+                    tracestate: None,
+                });
+                let body = json!({
+                    "status": "success",
+                    "data": {
+                        "resultType": "matrix",
+                        "result": [{
+                            "metric": { "__name__": "up", "env": "prod", "app": "billing" },
+                            "values": [[start_s, "0.5"], [start_s + 3600, "0.8"]]
+                        }]
+                    }
+                });
+                (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], body.to_string())
+            }
+        }),
+    );
+    let ana_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ana_addr = ana_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(ana_listener, ana_app).await;
+    });
+
+    let toml = format!(
+        r#"
+[auth]
+mode = "trusted_header"
+
+[auth.trusted_header]
+user_header = "X-Grafana-User"
+bearer_tokens = ["proxy-read-secret"]
+
+[pools.operational]
+url = "http://{ops_addr}"
+
+[pools.analytical]
+url = "http://{ana_addr}"
+
+[split]
+enabled = true
+boundary_age = "24h"
+hot_pool = "operational"
+cold_pool = "analytical"
+min_split_span = "1h"
+
+[[routes]]
+name = "default"
+when = {{}}
+pool = "analytical"
+
+[[policies]]
+name = "billing"
+groups = ["billing-ops"]
+allow = [{{ env = "prod", app = "billing" }}]
+"#
+    );
+
+    let cfg = Config::from_toml_str(&toml).unwrap();
+    let resolver = StaticGroupResolver::new(BTreeMap::from([("alice".to_owned(), vec!["billing-ops".to_owned()])]));
+    let runtime = RuntimeState::from_config_with_resolver(cfg, Arc::new(resolver)).unwrap();
+    let state = Arc::new(AppState::new(runtime, None));
+    let app = proxy_router(Arc::clone(&state));
+    let metrics_app = metrics_router(state);
+
+    let req = Request::builder()
+        .uri(format!("/api/v1/query_range?query=up&start={start_s}&end={end_s}&step=3600"))
+        .header("Authorization", "Bearer proxy-read-secret")
+        .header("X-Grafana-User", "alice")
+        .body(Body::empty())
+        .unwrap();
+
+    let (status, json) = read_json(app.oneshot(req).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["status"], "success");
+    assert_eq!(json["data"]["resultType"], "matrix");
+    let values = json["data"]["result"][0]["values"].as_array().unwrap();
+    assert_eq!(values.len(), 4);
+    assert_eq!(values[0][1], "0.5");
+    assert_eq!(values[3][1], "2");
+
+    // Both tiers received LBAC-enforced sub-queries with matching THANOS-TENANT isolation.
+    {
+        let log = captured.lock().unwrap();
+        assert_eq!(log.len(), 2);
+        assert!(log.iter().any(|r| r.pool == "operational" && r.query.contains("app%3D%22billing%22")));
+        assert!(log.iter().any(|r| r.pool == "analytical" && r.query.contains("app%3D%22billing%22")));
+    }
+
+    let prom = metrics_app.oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap()).await.unwrap();
+    let prom_text = String::from_utf8(to_bytes(prom.into_body(), 1024 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(prom_text.contains(r#"seriesgate_split_queries_total{result="ok"} 1"#), "{prom_text}");
+}

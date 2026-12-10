@@ -6,6 +6,7 @@ use seriesgate_promql::{EnforceOptions, analyze_promql, enforce_promql};
 
 use crate::api::extract_policy_tenants;
 use crate::params::{now_unix_ms, parse_prom_duration_ms, parse_prom_timestamp_ms};
+use crate::split::{SplitPlan, plan_range_split};
 
 /// Inputs to `seriesgate explain`.
 #[derive(Debug, Clone)]
@@ -43,6 +44,7 @@ pub struct ExplainReport {
     pub matched_route: Option<String>,
     pub chosen_pool: Option<String>,
     pub chosen_pool_url: Option<String>,
+    pub split_plan: Option<SplitPlan>,
     pub route_error: Option<String>,
 }
 
@@ -65,12 +67,15 @@ pub fn explain_query(cfg: &Config, req: &ExplainRequest) -> Result<ExplainReport
         None => 300_000,
     };
 
-    if let Some(step_raw) = &req.step {
-        let step_ms = parse_prom_duration_ms(step_raw)?;
-        if step_ms == 0 {
+    let step_ms = if let Some(step_raw) = &req.step {
+        let ms = parse_prom_duration_ms(step_raw)?;
+        if ms == 0 {
             return Err("step must be greater than zero".to_owned());
         }
-    }
+        ms
+    } else {
+        0
+    };
 
     let access = match req.caller {
         CallerClass::Interactive => cfg.resolve_access_for_groups(&req.groups).map_err(|err| err.to_string())?,
@@ -99,6 +104,8 @@ pub fn explain_query(cfg: &Config, req: &ExplainRequest) -> Result<ExplainReport
         tenants: extract_policy_tenants(&access.dnf),
     };
 
+    let split_plan = plan_range_split(cfg, req.caller, req.endpoint, q_start_ms, q_end_ms, step_ms, now_ms, &window);
+
     let (matched_route, chosen_pool, chosen_pool_url, route_error) = match classify_route(cfg, &ctx) {
         Ok(rule) => {
             let url = cfg.pools.get(&rule.pool).map(|p| p.url.clone());
@@ -126,6 +133,7 @@ pub fn explain_query(cfg: &Config, req: &ExplainRequest) -> Result<ExplainReport
         matched_route,
         chosen_pool,
         chosen_pool_url,
+        split_plan,
         route_error,
     })
 }
