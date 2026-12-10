@@ -29,6 +29,8 @@ struct CapturedRequest {
     body: String,
     thanos_tenant: Option<String>,
     scope_org_id: Option<String>,
+    traceparent: Option<String>,
+    tracestate: Option<String>,
 }
 
 #[derive(Clone)]
@@ -51,6 +53,8 @@ async fn spawn_mock_pool(name: &str, captured: Arc<Mutex<Vec<CapturedRequest>>>)
 async fn mock_pool_handler(State(state): State<MockPoolState>, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> impl IntoResponse {
     let thanos_tenant = headers.get("THANOS-TENANT").and_then(|v| v.to_str().ok()).map(ToOwned::to_owned);
     let scope_org_id = headers.get("X-Scope-OrgID").and_then(|v| v.to_str().ok()).map(ToOwned::to_owned);
+    let traceparent = headers.get("traceparent").and_then(|v| v.to_str().ok()).map(ToOwned::to_owned);
+    let tracestate = headers.get("tracestate").and_then(|v| v.to_str().ok()).map(ToOwned::to_owned);
 
     state.captured.lock().unwrap().push(CapturedRequest {
         pool: state.name.clone(),
@@ -60,6 +64,8 @@ async fn mock_pool_handler(State(state): State<MockPoolState>, method: Method, u
         body: String::from_utf8_lossy(&body).into_owned(),
         thanos_tenant,
         scope_org_id,
+        traceparent,
+        tracestate,
     });
 
     let payload = match uri.path() {
@@ -433,6 +439,8 @@ async fn metadata_series_injects_default_lookback_and_metrics_endpoints_work() {
         .uri("/api/v1/series")
         .header("Authorization", "Bearer proxy-read-secret")
         .header("X-Grafana-User", "bob")
+        .header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+        .header("tracestate", "grafana=1")
         .body(Body::empty())
         .unwrap();
     let (status, _) = read_json(app.oneshot(req).await.unwrap()).await;
@@ -445,6 +453,11 @@ async fn metadata_series_injects_default_lookback_and_metrics_endpoints_work() {
         assert!(log[0].query.contains("end="));
         // bob has 2 DNF clauses -> expanded into 2 match[] parameters
         assert_eq!(log[0].query.matches("match%5B%5D=").count(), 2);
+        // W3C traceparent propagates the same trace-id with a new child span-id + tracestate
+        let tp = log[0].traceparent.as_deref().expect("traceparent forwarded to upstream");
+        assert!(tp.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"));
+        assert!(!tp.contains("00f067aa0ba902b7"));
+        assert_eq!(log[0].tracestate.as_deref(), Some("grafana=1"));
     }
 
     // Self-metrics and health endpoints
@@ -457,6 +470,8 @@ async fn metadata_series_injects_default_lookback_and_metrics_endpoints_work() {
     let prom_text = String::from_utf8(to_bytes(prom.into_body(), 1024 * 1024).await.unwrap().to_vec()).unwrap();
     assert!(prom_text.contains("seriesgate_requests_total"));
     assert!(prom_text.contains("seriesgate_pool_dispatches_total"));
+    assert!(prom_text.contains("seriesgate_ldap_lookups_total"));
+    assert!(prom_text.contains("seriesgate_ldap_lookup_duration_seconds"));
 
     // Explain dry-run matches live routing
     let report = explain_query(

@@ -2211,6 +2211,7 @@ dependencies = [
  "seriesgate-identity",
  "seriesgate-promql",
  "seriesgate-remote",
+ "sha2",
  "snap",
  "tokio",
  "tokio-rustls",

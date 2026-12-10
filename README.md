@@ -37,6 +37,7 @@ See:
 
 - [Architecture Specification](docs/architecture.md)
 - [Open Remote-Config Protocol](docs/remote-config.md)
+- [Hot-Path Benchmarks](docs/benchmarks.md)
 - [Implementation Roadmap & Plan](docs/roadmap.md)
 
 ## Quickstart

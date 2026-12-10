@@ -120,23 +120,30 @@ impl BackfeedBridge {
         let mut join_set = JoinSet::new();
         let tenant_header = self.cfg.tenant_header.clone();
         let coalesce_mode = self.cfg.dedup_mode == BackfeedDedupMode::Coalesce;
+        let traceparent = headers.get("traceparent").and_then(|v| v.to_str().ok()).map(ToOwned::to_owned);
+        let tracestate = headers.get("tracestate").and_then(|v| v.to_str().ok()).map(ToOwned::to_owned);
 
         for (target, batch_req) in partitioned.batches {
             let encoded = encode_snappy_write_request(&batch_req)?;
             let client = self.client.clone();
             let tenant_header = tenant_header.clone();
+            let traceparent = traceparent.clone();
+            let tracestate = tracestate.clone();
 
             join_set.spawn(async move {
-                let resp = client
+                let mut req_builder = client
                     .post(&target.receive_url)
                     .header(header::CONTENT_TYPE, "application/x-protobuf")
                     .header(header::CONTENT_ENCODING, "snappy")
                     .header("X-Prometheus-Remote-Write-Version", "0.1.0")
-                    .header(&tenant_header, &target.tenant)
-                    .body(encoded)
-                    .send()
-                    .await
-                    .map_err(|err| BackfeedError::UpstreamTransport(err.to_string()))?;
+                    .header(&tenant_header, &target.tenant);
+                if let Some(tp) = &traceparent {
+                    req_builder = req_builder.header("traceparent", tp);
+                }
+                if let Some(ts) = &tracestate {
+                    req_builder = req_builder.header("tracestate", ts);
+                }
+                let resp = req_builder.body(encoded).send().await.map_err(|err| BackfeedError::UpstreamTransport(err.to_string()))?;
 
                 let status = resp.status();
                 if status.is_success() {
