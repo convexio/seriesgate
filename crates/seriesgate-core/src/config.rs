@@ -398,13 +398,35 @@ pub struct BackfeedRoute {
 /// Optional open HTTP remote-config pull & heartbeat settings (Phase 2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteConfig {
+    /// Config pull URL (e.g. `https://control-plane.example.internal/agent/v1/seriesgate/config`).
     pub url: String,
+    /// Optional heartbeat POST URL (derived by replacing trailing `/config` with `/heartbeat` when omitted).
+    #[serde(default)]
+    pub heartbeat_url: Option<String>,
+    /// Disable periodic heartbeat reporting.
+    #[serde(default)]
+    pub disable_heartbeat: bool,
+    /// Optional inline bearer token for control-plane authentication.
+    #[serde(default)]
+    pub bearer_token: Option<String>,
+    /// Optional path to a file containing the bearer token.
+    #[serde(default)]
+    pub bearer_token_file: Option<String>,
+    /// Optional stable instance identifier reported in headers and heartbeats.
+    #[serde(default)]
+    pub instance_id: Option<String>,
     #[serde(default = "default_poll_interval")]
     pub poll_interval: PromDuration,
+    #[serde(default = "default_poll_interval")]
+    pub heartbeat_interval: PromDuration,
     #[serde(default)]
     pub cache_dir: Option<String>,
     #[serde(default)]
     pub ca_file: Option<String>,
+    #[serde(default)]
+    pub client_cert_file: Option<String>,
+    #[serde(default)]
+    pub client_key_file: Option<String>,
 }
 
 /// Resolved effective access decision for a caller.
@@ -553,8 +575,17 @@ impl Config {
         // Validate optional remote config.
         if let Some(remote) = &self.remote {
             validate_http_url("remote.url", &remote.url)?;
+            if let Some(hb) = &remote.heartbeat_url {
+                validate_http_url("remote.heartbeat_url", hb)?;
+            }
             if remote.poll_interval.is_zero() {
                 return Err(ConfigError::Validation("remote.poll_interval must be greater than zero".to_owned()));
+            }
+            if remote.heartbeat_interval.is_zero() {
+                return Err(ConfigError::Validation("remote.heartbeat_interval must be greater than zero".to_owned()));
+            }
+            if remote.client_cert_file.is_some() != remote.client_key_file.is_some() {
+                return Err(ConfigError::Validation("remote.client_cert_file and remote.client_key_file must both be set for mTLS".to_owned()));
             }
         }
 

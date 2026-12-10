@@ -14,6 +14,7 @@ seriesgate-backfeed = { path = "crates/seriesgate-backfeed" }
 seriesgate-core = { path = "crates/seriesgate-core" }
 seriesgate-identity = { path = "crates/seriesgate-identity" }
 seriesgate-promql = { path = "crates/seriesgate-promql" }
+seriesgate-remote = { path = "crates/seriesgate-remote" }
 
 arc-swap = "1.9.5"
 async-trait = "0.1"

@@ -20,6 +20,7 @@ seriesgate-backfeed.workspace = true
 seriesgate-core.workspace = true
 seriesgate-identity.workspace = true
 seriesgate-promql.workspace = true
+seriesgate-remote.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

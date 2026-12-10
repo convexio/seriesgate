@@ -8,9 +8,10 @@ use seriesgate::api::proxy_router;
 use seriesgate::explain::{ExplainRequest, explain_query, format_explain_text};
 use seriesgate::metrics::metrics_router;
 use seriesgate::state::{AppState, RuntimeState, load_config_file};
-use seriesgate_core::{CallerClass, EndpointKind};
+use seriesgate_core::{CallerClass, EndpointKind, RemoteConfig};
+use seriesgate_remote::{PollOutcome, RemoteClient};
 use tokio::net::TcpListener;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -217,6 +218,7 @@ fn run_serve(config_path: PathBuf) -> ExitCode {
     };
     let listen_addr = cfg.listen.clone();
     let metrics_addr = cfg.metrics_listen.clone();
+    let remote_cfg = cfg.remote.clone();
 
     let runtime = match RuntimeState::from_config(cfg) {
         Ok(r) => r,
@@ -234,7 +236,7 @@ fn run_serve(config_path: PathBuf) -> ExitCode {
         }
     };
 
-    match rt.block_on(serve_async(Arc::new(AppState::new(runtime, Some(config_path))), listen_addr, metrics_addr)) {
+    match rt.block_on(serve_async(Arc::new(AppState::new(runtime, Some(config_path))), listen_addr, metrics_addr, remote_cfg)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             error!(error = %err, "seriesgate server exited with error");
@@ -243,11 +245,64 @@ fn run_serve(config_path: PathBuf) -> ExitCode {
     }
 }
 
-async fn serve_async(state: Arc<AppState>, listen_addr: String, metrics_addr: String) -> Result<(), String> {
+async fn serve_async(state: Arc<AppState>, listen_addr: String, metrics_addr: String, remote_cfg: Option<RemoteConfig>) -> Result<(), String> {
     let proxy_listener = TcpListener::bind(&listen_addr).await.map_err(|err| format!("failed to bind {listen_addr}: {err}"))?;
     let metrics_listener = TcpListener::bind(&metrics_addr).await.map_err(|err| format!("failed to bind {metrics_addr}: {err}"))?;
 
     info!(listen = %listen_addr, metrics_listen = %metrics_addr, "seriesgate listening");
+
+    // Optional Phase 2 open HTTP remote-config pull & heartbeat loops.
+    if let Some(rcfg) = remote_cfg {
+        let client = Arc::new(RemoteClient::new(rcfg.clone(), env!("CARGO_PKG_VERSION")).map_err(|err| err.to_string())?);
+        if let Some((sha, cached_cfg)) = client.load_cached_startup().await {
+            match RuntimeState::from_config(cached_cfg) {
+                Ok(rt) => {
+                    state.swap_runtime(rt);
+                    info!(sha256 = %sha, "bootstrapped seriesgate from cached remote configuration");
+                }
+                Err(err) => warn!(error = %err, "ignoring cached remote configuration that failed runtime init"),
+            }
+        }
+
+        // Initial best-effort pull before entering steady-state loop.
+        run_remote_poll(&client, &state).await;
+
+        let poll_client = Arc::clone(&client);
+        let poll_state = Arc::clone(&state);
+        let poll_every = std::time::Duration::from_millis(rcfg.poll_interval.as_millis().max(1_000));
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(poll_every);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                run_remote_poll(&poll_client, &poll_state).await;
+            }
+        });
+
+        if client.heartbeat_url().is_some() {
+            let hb_client = Arc::clone(&client);
+            let hb_state = Arc::clone(&state);
+            let hb_every = std::time::Duration::from_millis(rcfg.heartbeat_interval.as_millis().max(1_000));
+            tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(hb_every);
+                loop {
+                    ticker.tick().await;
+                    let (pools, policies) = {
+                        let rt = hb_state.runtime();
+                        (rt.config.pools.len(), rt.config.policies.len())
+                    };
+                    let counters = hb_state.metrics.snapshot_counters();
+                    match hb_client.send_heartbeat(pools, policies, counters).await {
+                        Ok(()) => hb_state.metrics.inc_remote_heartbeat("ok"),
+                        Err(err) => {
+                            hb_state.metrics.inc_remote_heartbeat("error");
+                            warn!(error = %err, "remote heartbeat delivery failed");
+                        }
+                    }
+                }
+            });
+        }
+    }
 
     // Spawn SIGHUP hot-reload watcher on Unix.
     #[cfg(unix)]
@@ -295,5 +350,28 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+async fn run_remote_poll(client: &RemoteClient, state: &AppState) {
+    let outcome = client
+        .poll_once(|next_cfg| {
+            let next_rt = RuntimeState::from_config(next_cfg)?;
+            state.swap_runtime(next_rt);
+            Ok(())
+        })
+        .await;
+
+    match outcome {
+        PollOutcome::Applied { .. } => state.metrics.inc_remote_poll("applied"),
+        PollOutcome::NotModified => state.metrics.inc_remote_poll("not_modified"),
+        PollOutcome::ValidationFailed { sha256, error } => {
+            state.metrics.inc_remote_poll("invalid");
+            error!(sha256 = %sha256, error = %error, "remote configuration rejected; retaining last-known-good configuration");
+        }
+        PollOutcome::FetchFailed { error } => {
+            state.metrics.inc_remote_poll("error");
+            warn!(error = %error, "remote configuration poll failed; retaining last-known-good configuration");
+        }
     }
 }

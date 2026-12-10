@@ -49,11 +49,29 @@ pub fn build_rustls_client_config(ca_file: Option<&str>) -> Result<Arc<rustls::C
 
 /// Build a `reqwest::Client` configured with optional custom CA PEM bundle.
 pub fn build_reqwest_client(ca_file: Option<&str>, timeout_secs: u64) -> Result<reqwest::Client, IdentityError> {
+    build_reqwest_client_with_mtls(ca_file, None, None, timeout_secs)
+}
+
+/// Build a `reqwest::Client` configured with optional custom CA PEM bundle and optional mTLS client identity.
+pub fn build_reqwest_client_with_mtls(
+    ca_file: Option<&str>,
+    client_cert_file: Option<&str>,
+    client_key_file: Option<&str>,
+    timeout_secs: u64,
+) -> Result<reqwest::Client, IdentityError> {
     let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(timeout_secs));
     if let Some(path) = ca_file {
         let pem = fs::read(path).map_err(|err| IdentityError::Tls(format!("failed to read CA file '{path}': {err}")))?;
         let cert = reqwest::Certificate::from_pem(&pem).map_err(|err| IdentityError::Tls(format!("invalid CA PEM '{path}': {err}")))?;
         builder = builder.add_root_certificate(cert);
+    }
+    if let (Some(cert_path), Some(key_path)) = (client_cert_file, client_key_file) {
+        let mut combined = fs::read(cert_path).map_err(|err| IdentityError::Tls(format!("failed to read client cert '{cert_path}': {err}")))?;
+        combined.push(b'\n');
+        let key_bytes = fs::read(key_path).map_err(|err| IdentityError::Tls(format!("failed to read client key '{key_path}': {err}")))?;
+        combined.extend_from_slice(&key_bytes);
+        let identity = reqwest::Identity::from_pem(&combined).map_err(|err| IdentityError::Tls(format!("invalid mTLS client identity PEM: {err}")))?;
+        builder = builder.identity(identity);
     }
     builder.build().map_err(|err| IdentityError::Tls(err.to_string()))
 }

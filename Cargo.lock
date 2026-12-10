@@ -2208,6 +2208,7 @@ dependencies = [
  "seriesgate-core",
  "seriesgate-identity",
  "seriesgate-promql",
+ "seriesgate-remote",
  "snap",
  "tokio",
  "tower",
@@ -2280,6 +2281,25 @@ dependencies = [
  "promql-parser",
  "seriesgate-core",
  "thiserror",
+]
+
+[[package]]
+name = "seriesgate-remote"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "hex",
+ "http",
+ "reqwest",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "seriesgate-core",
+ "seriesgate-identity",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
