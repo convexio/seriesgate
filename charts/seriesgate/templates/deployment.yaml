@@ -43,17 +43,35 @@ spec:
             - serve
             - --config
             - /etc/seriesgate/config.toml
-          {{- with .Values.env }}
+            - --mode
+            - {{ .Values.mode | default "proxy" }}
+          {{- if or .Values.env (and .Values.remoteConfig.enabled .Values.remoteConfig.existingTokenSecret) }}
           env:
+            {{- with .Values.env }}
             {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- if and .Values.remoteConfig.enabled .Values.remoteConfig.existingTokenSecret }}
+            - name: SERIESGATE_REMOTE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.remoteConfig.existingTokenSecret }}
+                  key: {{ .Values.remoteConfig.tokenSecretKey | default "token" }}
+            {{- end }}
           {{- end }}
           ports:
+            {{- if ne (.Values.mode | default "proxy") "store-filter" }}
             - name: http
               containerPort: 9090
               protocol: TCP
+            {{- end }}
             - name: metrics
               containerPort: 9091
               protocol: TCP
+            {{- if or .Values.storeFilter.enabled (eq (.Values.mode | default "proxy") "store-filter") }}
+            - name: store-grpc
+              containerPort: {{ .Values.storeFilter.port }}
+              protocol: TCP
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz
@@ -78,6 +96,35 @@ spec:
               mountPath: /etc/seriesgate/ca
               readOnly: true
             {{- end }}
+            {{- if .Values.tls.existingSecret }}
+            - name: tls
+              mountPath: /etc/seriesgate/tls
+              readOnly: true
+            {{- end }}
+            {{- if .Values.tls.clientCaSecret }}
+            - name: client-ca
+              mountPath: /etc/seriesgate/client-ca
+              readOnly: true
+            {{- end }}
+            {{- if and .Values.storeFilter.enabled .Values.storeFilter.tls.existingSecret }}
+            - name: store-tls
+              mountPath: /etc/seriesgate/store-tls
+              readOnly: true
+            {{- end }}
+            {{- if and .Values.storeFilter.enabled .Values.storeFilter.upstreamTls.existingSecret }}
+            - name: store-upstream-tls
+              mountPath: /etc/seriesgate/store-upstream-tls
+              readOnly: true
+            {{- end }}
+            {{- if .Values.remoteConfig.enabled }}
+            - name: remote-cache
+              mountPath: {{ .Values.remoteConfig.cacheDir | default "/var/cache/seriesgate" }}
+            {{- if .Values.remoteConfig.existingTokenSecret }}
+            - name: remote-token
+              mountPath: /etc/seriesgate/remote
+              readOnly: true
+            {{- end }}
+            {{- end }}
       volumes:
         - name: config
           {{- if .Values.existingConfigSecret }}
@@ -95,6 +142,36 @@ spec:
         - name: extra-ca
           configMap:
             name: {{ .Values.extraCaConfigMap }}
+        {{- end }}
+        {{- if .Values.tls.existingSecret }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.tls.existingSecret }}
+        {{- end }}
+        {{- if .Values.tls.clientCaSecret }}
+        - name: client-ca
+          secret:
+            secretName: {{ .Values.tls.clientCaSecret }}
+        {{- end }}
+        {{- if and .Values.storeFilter.enabled .Values.storeFilter.tls.existingSecret }}
+        - name: store-tls
+          secret:
+            secretName: {{ .Values.storeFilter.tls.existingSecret }}
+        {{- end }}
+        {{- if and .Values.storeFilter.enabled .Values.storeFilter.upstreamTls.existingSecret }}
+        - name: store-upstream-tls
+          secret:
+            secretName: {{ .Values.storeFilter.upstreamTls.existingSecret }}
+        {{- end }}
+        {{- if .Values.remoteConfig.enabled }}
+        - name: remote-cache
+          emptyDir:
+            sizeLimit: {{ .Values.remoteConfig.cacheSizeLimit | default "32Mi" }}
+        {{- if .Values.remoteConfig.existingTokenSecret }}
+        - name: remote-token
+          secret:
+            secretName: {{ .Values.remoteConfig.existingTokenSecret }}
+        {{- end }}
         {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:

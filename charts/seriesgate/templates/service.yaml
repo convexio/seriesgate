@@ -11,13 +11,21 @@ metadata:
 spec:
   type: {{ .Values.service.type }}
   ports:
+    {{- if ne (.Values.mode | default "proxy") "store-filter" }}
     - port: {{ .Values.service.proxyPort }}
       targetPort: http
       protocol: TCP
       name: http
+    {{- end }}
     - port: {{ .Values.service.metricsPort }}
       targetPort: metrics
       protocol: TCP
       name: metrics
+    {{- if or .Values.storeFilter.enabled (eq (.Values.mode | default "proxy") "store-filter") }}
+    - port: {{ .Values.storeFilter.port }}
+      targetPort: store-grpc
+      protocol: TCP
+      name: store-grpc
+    {{- end }}
   selector:
     {{- include "seriesgate.selectorLabels" . | nindent 4 }}

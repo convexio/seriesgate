@@ -1,0 +1,41 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "seriesgate.fullname" . }}
+  labels:
+    {{- include "seriesgate.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "seriesgate.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    {{- if .Values.networkPolicy.ingress }}
+    {{- toYaml .Values.networkPolicy.ingress | nindent 4 }}
+    {{- else }}
+    - ports:
+        {{- if ne (.Values.mode | default "proxy") "store-filter" }}
+        - protocol: TCP
+          port: http
+        {{- end }}
+        - protocol: TCP
+          port: metrics
+        {{- if or .Values.storeFilter.enabled (eq (.Values.mode | default "proxy") "store-filter") }}
+        - protocol: TCP
+          port: store-grpc
+        {{- end }}
+    {{- end }}
+  egress:
+    {{- if .Values.networkPolicy.egress }}
+    {{- toYaml .Values.networkPolicy.egress | nindent 4 }}
+    {{- else }}
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    {{- end }}
+{{- end }}

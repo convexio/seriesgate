@@ -1,0 +1,50 @@
+replicaCount: 2
+mode: "proxy"
+
+tls:
+  existingSecret: seriesgate-server-tls
+  clientCaSecret: seriesgate-client-ca
+
+storeFilter:
+  enabled: true
+  port: 10901
+  tls:
+    existingSecret: seriesgate-store-tls
+  upstreamTls:
+    existingSecret: seriesgate-store-upstream-tls
+
+remoteConfig:
+  enabled: true
+  existingTokenSecret: seriesgate-remote-token
+  tokenSecretKey: token
+  cacheDir: /var/cache/seriesgate
+  cacheSizeLimit: 64Mi
+
+serviceMonitor:
+  enabled: true
+  additionalLabels:
+    release: prometheus
+
+prometheusRule:
+  enabled: true
+  namespace: monitoring
+  additionalLabels:
+    release: prometheus
+
+networkPolicy:
+  enabled: true
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
+        - protocol: TCP
+          port: 9090
+        - protocol: TCP
+          port: 10901
+        - protocol: TCP
+          port: 636
+        - protocol: TCP
+          port: 443
