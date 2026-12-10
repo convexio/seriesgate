@@ -9,11 +9,13 @@ use seriesgate::api::proxy_router;
 use seriesgate::explain::{ExplainRequest, explain_query, format_explain_text};
 use seriesgate::metrics::metrics_router;
 use seriesgate::state::{AppState, RuntimeState, load_config_file};
-use seriesgate::tls_server::serve_tls;
+use seriesgate::tls_server::serve_tls_with_reload;
 use seriesgate_core::{CallerClass, EndpointKind, RemoteConfig, ServerTlsConfig, StoreFilterConfig};
+use seriesgate_identity::tls::{TlsReloadCallback, ensure_default_crypto_provider};
 use seriesgate_remote::{PollOutcome, RemoteClient};
-use seriesgate_storeapi::serve_store_filter;
+use seriesgate_storeapi::serve_store_filter_with_reload;
 use tokio::net::TcpListener;
+use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -228,6 +230,7 @@ fn run_explain(path: &Path, req: &ExplainRequest, format: OutputFormat) -> ExitC
 }
 
 fn run_serve(config_path: PathBuf, mode: ServeMode) -> ExitCode {
+    ensure_default_crypto_provider();
     tracing_subscriber::fmt().with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))).json().init();
 
     let cfg = match load_config_file(&config_path) {
@@ -357,10 +360,13 @@ async fn serve_async(
         }
     }
 
-    // Spawn SIGHUP hot-reload watcher on Unix.
+    let (tls_reload_tx, _) = broadcast::channel::<()>(16);
+
+    // Spawn SIGHUP hot-reload watcher on Unix (reloads both config and live TLS certificates).
     #[cfg(unix)]
     {
         let reload_state = Arc::clone(&state);
+        let sighup_tls_tx = tls_reload_tx.clone();
         tokio::spawn(async move {
             let Ok(mut sighup) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) else {
                 return;
@@ -370,20 +376,26 @@ async fn serve_async(
                     Ok(()) => info!("reloaded seriesgate configuration via SIGHUP"),
                     Err(err) => error!(error = %err, "SIGHUP reload failed; retaining last-known-good configuration"),
                 }
+                let _ = sighup_tls_tx.send(());
             }
         });
     }
 
     let proxy_app = proxy_router(Arc::clone(&state));
     let store_cfg_swap = Arc::new(ArcSwap::from_pointee(state.runtime().config.clone()));
+    let proxy_metrics = Arc::clone(&state.metrics);
+    let store_metrics = Arc::clone(&state.metrics);
     let metrics_app = metrics_router(state);
+
+    let proxy_tls_rx = tls_reload_tx.subscribe();
+    let store_tls_rx = tls_reload_tx.subscribe();
 
     let metrics_srv = async { axum::serve(metrics_listener, metrics_app).with_graceful_shutdown(shutdown_signal()).await.map_err(|err| err.to_string()) };
     let proxy_srv = async {
         match proxy_listener {
             Some(listener) => {
                 if let Some(tls) = &tls_cfg {
-                    serve_tls(listener, proxy_app, tls, shutdown_signal()).await
+                    serve_tls_with_reload(listener, proxy_app, tls, Some(proxy_tls_rx), Some(proxy_metrics), shutdown_signal()).await
                 } else {
                     axum::serve(listener, proxy_app).with_graceful_shutdown(shutdown_signal()).await.map_err(|err| err.to_string())
                 }
@@ -393,7 +405,14 @@ async fn serve_async(
     };
     let store_srv = async {
         match (store_listener, store_filter_cfg) {
-            (Some(listener), Some(sf)) => serve_store_filter(listener, store_cfg_swap, sf, shutdown_signal()).await.map_err(|err| err.to_string()),
+            (Some(listener), Some(sf)) => {
+                let on_tls_reload: TlsReloadCallback = Arc::new(move |ok: bool| {
+                    store_metrics.inc_tls_reload(if ok { "ok" } else { "error" });
+                });
+                serve_store_filter_with_reload(listener, store_cfg_swap, sf, Some(store_tls_rx), Some(on_tls_reload), shutdown_signal())
+                    .await
+                    .map_err(|err| err.to_string())
+            }
             _ => Ok(()),
         }
     };

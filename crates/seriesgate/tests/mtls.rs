@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -13,16 +14,20 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use prost::Message;
+use rustls::{NamedGroup, ProtocolVersion};
+use rustls_pki_types::ServerName;
 use seriesgate::api::proxy_router;
+use seriesgate::metrics::Metrics;
 use seriesgate::state::{AppState, RuntimeState};
-use seriesgate::tls_server::serve_tls;
+use seriesgate::tls_server::{serve_tls, serve_tls_with_reload};
 use seriesgate_backfeed::codec::encode_snappy_write_request;
 use seriesgate_backfeed::proto::{Label, Sample, TimeSeries, WriteRequest};
-use seriesgate_core::{Config, ServerTlsConfig};
+use seriesgate_core::{Config, PromDuration, ServerTlsConfig};
 use seriesgate_identity::StaticGroupResolver;
-use seriesgate_identity::tls::build_reqwest_client_with_mtls;
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use seriesgate_identity::tls::{build_reqwest_client_with_mtls, build_rustls_client_config_with_mtls, extract_peer_identity};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{broadcast, oneshot};
+use tokio_rustls::TlsConnector;
 
 struct TempCerts {
     dir: PathBuf,
@@ -335,10 +340,185 @@ tenant = "alerts"
         "expected mTLS CN 'grafana-proxy-01' stamped as rule_replica, got: {labels:?}"
     );
 
-    // 3. Client WITHOUT client cert fails TLS handshake when require_client_cert = true.
+    // 3. Verify TLS 1.3 negotiates post-quantum hybrid X25519MLKEM768 key exchange.
+    let pqc_client_cfg = build_rustls_client_config_with_mtls(
+        Some(certs.ca_cert.to_str().unwrap()),
+        Some(certs.client_cert.to_str().unwrap()),
+        Some(certs.client_key.to_str().unwrap()),
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+    )
+    .unwrap();
+    let pqc_connector = TlsConnector::from(pqc_client_cfg);
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let tls_stream = pqc_connector.connect(ServerName::try_from("localhost").unwrap(), tcp).await.unwrap();
+    let (_, conn) = tls_stream.get_ref();
+    assert_eq!(conn.protocol_version(), Some(ProtocolVersion::TLSv1_3), "expected TLS 1.3");
+    assert_eq!(
+        conn.negotiated_key_exchange_group().map(|g| g.name()),
+        Some(NamedGroup::X25519MLKEM768),
+        "expected post-quantum hybrid X25519MLKEM768 key exchange"
+    );
+    drop(tls_stream);
+
+    // 4. Client WITHOUT client cert fails TLS handshake when require_client_cert = true.
     let no_cert_client = build_reqwest_client_with_mtls(Some(certs.ca_cert.to_str().unwrap()), None, None, 5).unwrap();
     let no_cert_res = no_cert_client.get(format!("https://127.0.0.1:{}/api/v1/query?query=up", addr.port())).header("X-Grafana-User", "alice").send().await;
     assert!(no_cert_res.is_err(), "expected TLS handshake rejection without client certificate");
+
+    let _ = shutdown_tx.send(());
+    srv_handle.await.unwrap().unwrap();
+}
+
+fn generate_server_cert_signed_by_ca(dir: &Path, prefix: &str, cn: &str) -> (PathBuf, PathBuf) {
+    let key = dir.join(format!("{prefix}.key"));
+    let csr = dir.join(format!("{prefix}.csr"));
+    let crt = dir.join(format!("{prefix}.crt"));
+    let subj = format!("/CN={cn}");
+    run_openssl(
+        &[
+            "req",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            key.to_str().unwrap(),
+            "-out",
+            csr.to_str().unwrap(),
+            "-subj",
+            &subj,
+        ],
+        dir,
+    );
+    run_openssl(
+        &[
+            "x509",
+            "-req",
+            "-in",
+            csr.to_str().unwrap(),
+            "-CA",
+            "ca.crt",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-out",
+            crt.to_str().unwrap(),
+            "-days",
+            "2",
+            "-extfile",
+            "server.ext",
+        ],
+        dir,
+    );
+    (crt, key)
+}
+
+async fn fetch_server_leaf_cert_info(addr: std::net::SocketAddr, ca_cert: &Path) -> (Option<String>, Vec<u8>) {
+    let client_cfg = build_rustls_client_config_with_mtls(Some(ca_cert.to_str().unwrap()), None, None, vec![b"http/1.1".to_vec()]).unwrap();
+    let connector = TlsConnector::from(client_cfg);
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let tls_stream = connector.connect(ServerName::try_from("localhost").unwrap(), tcp).await.unwrap();
+    let (_, conn) = tls_stream.get_ref();
+    assert_eq!(conn.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+    assert_eq!(conn.negotiated_key_exchange_group().map(|g| g.name()), Some(NamedGroup::X25519MLKEM768));
+    let certs = conn.peer_certificates().expect("server must present leaf certificate");
+    let cn = extract_peer_identity(Some(certs)).and_then(|id| id.common_name);
+    let der = certs[0].as_ref().to_vec();
+    (cn, der)
+}
+
+#[tokio::test]
+async fn live_tls_cert_hot_reload_swaps_cert_without_restart_and_retains_valid_on_error() {
+    let certs = generate_ephemeral_certs("hot-reload");
+
+    // Generate distinct initial cert v1 with explicit CN=seriesgate-v1.
+    let (v1_crt, v1_key) = generate_server_cert_signed_by_ca(&certs.dir, "v1", "seriesgate-v1");
+    fs::copy(&v1_crt, &certs.server_cert).unwrap();
+    fs::copy(&v1_key, &certs.server_key).unwrap();
+
+    let tls_cfg = ServerTlsConfig {
+        cert_file: certs.server_cert.to_string_lossy().into_owned(),
+        key_file: certs.server_key.to_string_lossy().into_owned(),
+        client_ca_file: None,
+        require_client_cert: false,
+        reload_interval: Some(PromDuration::from_millis(100)),
+    };
+
+    let router = Router::new().route("/ping", get(|| async { StatusCode::OK }));
+    let metrics = Arc::new(Metrics::new());
+    let (reload_tx, reload_rx) = broadcast::channel::<()>(8);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let srv_metrics = Arc::clone(&metrics);
+    let srv_handle = tokio::spawn(async move {
+        serve_tls_with_reload(listener, router, &tls_cfg, Some(reload_rx), Some(srv_metrics), async {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    // 1. Initial connection serves v1 certificate over TLS 1.3 + X25519MLKEM768.
+    let (cn1, der1) = fetch_server_leaf_cert_info(addr, &certs.ca_cert).await;
+    assert_eq!(cn1.as_deref(), Some("seriesgate-v1"));
+
+    // 2. Overwrite server cert+key on disk with freshly generated v2 cert and wait for periodic hot-reload.
+    let (v2_crt, v2_key) = generate_server_cert_signed_by_ca(&certs.dir, "v2", "seriesgate-v2");
+    fs::rename(&v2_crt, &certs.server_cert).unwrap();
+    fs::rename(&v2_key, &certs.server_key).unwrap();
+
+    let mut observed_v2 = None;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let (cn, der) = fetch_server_leaf_cert_info(addr, &certs.ca_cert).await;
+        if cn.as_deref() == Some("seriesgate-v2") && der != der1 {
+            observed_v2 = Some(der);
+            break;
+        }
+    }
+    let der2 = observed_v2.expect("expected live TLS cert hot-reload to serve seriesgate-v2 without restart");
+    assert_ne!(der1, der2);
+
+    let prom_after_v2 = metrics.encode_text().unwrap();
+    assert!(
+        prom_after_v2.contains("seriesgate_tls_reloads_total{result=\"ok\"}"),
+        "expected seriesgate_tls_reloads_total{{result=\"ok\"}} metric, got:\n{prom_after_v2}"
+    );
+
+    // 3. Corrupt cert on disk: reload must fail safely, increment error metric, and keep serving v2.
+    fs::write(&certs.server_cert, b"NOT-A-VALID-PEM-CERT\n").unwrap();
+    let mut saw_error_metric = false;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if metrics.encode_text().unwrap().contains("seriesgate_tls_reloads_total{result=\"error\"}") {
+            saw_error_metric = true;
+            break;
+        }
+    }
+    assert!(saw_error_metric, "expected seriesgate_tls_reloads_total{{result=\"error\"}} after corrupt PEM");
+
+    let (cn_after_err, der_after_err) = fetch_server_leaf_cert_info(addr, &certs.ca_cert).await;
+    assert_eq!(cn_after_err.as_deref(), Some("seriesgate-v2"), "must retain last valid TLS acceptor on reload error");
+    assert_eq!(der_after_err, der2);
+
+    // 4. Write v3 cert+key and trigger immediate reload via broadcast channel (same path as SIGHUP).
+    let (v3_crt, v3_key) = generate_server_cert_signed_by_ca(&certs.dir, "v3", "seriesgate-v3");
+    fs::rename(&v3_crt, &certs.server_cert).unwrap();
+    fs::rename(&v3_key, &certs.server_key).unwrap();
+    let _ = reload_tx.send(());
+
+    let mut observed_v3 = false;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let (cn, der) = fetch_server_leaf_cert_info(addr, &certs.ca_cert).await;
+        if cn.as_deref() == Some("seriesgate-v3") && der != der2 {
+            observed_v3 = true;
+            break;
+        }
+    }
+    assert!(observed_v3, "expected SIGHUP/broadcast trigger to reload seriesgate-v3 immediately");
 
     let _ = shutdown_tx.send(());
     srv_handle.await.unwrap().unwrap();

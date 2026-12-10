@@ -7,6 +7,7 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+arc-swap.workspace = true
 async-trait.workspace = true
 http.workspace = true
 jsonwebtoken.workspace = true
@@ -22,6 +23,7 @@ seriesgate-core.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tracing.workspace = true
 
 [lints]

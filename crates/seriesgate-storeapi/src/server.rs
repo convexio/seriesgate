@@ -1,7 +1,10 @@
-//! HTTP/2 gRPC server implementing a transparent LBAC-enforcing Thanos StoreAPI filter.
+//! HTTP/2 gRPC server implementing a transparent LBAC-enforcing Thanos StoreAPI filter,
+//! with optional inbound and upstream TLS/mTLS (ALPN `h2`, post-quantum hybrid `X25519MLKEM768`)
+//! and live inbound certificate/key/client-CA hot-reload.
 
 use std::convert::Infallible;
 use std::future::Future;
+use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -11,16 +14,21 @@ use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, header};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, Incoming};
+use hyper::rt::{Read, ReadBufCursor, Write};
 use hyper::server::conn::http2;
 use hyper::service::service_fn;
 use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use prost::Message;
+use rustls_pki_types::ServerName;
 use seriesgate_core::{Config, DnfPolicy, StoreFilterConfig};
+use seriesgate_identity::tls::{ReloadableTlsAcceptor, TlsReloadCallback, build_rustls_client_config_with_mtls};
 use thiserror::Error;
-use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tower::Service;
 use tracing::{debug, info, warn};
 
 use crate::filter::{dnf_clause_to_store_matchers, filter_series_response, merge_label_names, merge_label_values};
@@ -34,9 +42,135 @@ pub enum StoreFilterError {
     InvalidConfig(String),
     #[error("TCP bind failed: {0}")]
     Bind(String),
+    #[error("TLS initialization failed: {0}")]
+    Tls(String),
 }
 
-type H2Client = Client<HttpConnector, Full<Bytes>>;
+/// Transport stream returned by [`StoreConnector`] supporting plaintext TCP or `tokio-rustls` TLS.
+pub enum StoreIo {
+    Plain(TokioIo<TcpStream>),
+    Tls(TokioIo<Box<tokio_rustls::client::TlsStream<TcpStream>>>),
+}
+
+impl Read for StoreIo {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: ReadBufCursor<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(io) => Pin::new(io).poll_read(cx, buf),
+            Self::Tls(io) => Pin::new(io).poll_read(cx, buf),
+        }
+    }
+}
+
+impl Write for StoreIo {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(io) => Pin::new(io).poll_write(cx, buf),
+            Self::Tls(io) => Pin::new(io).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(io) => Pin::new(io).poll_flush(cx),
+            Self::Tls(io) => Pin::new(io).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(io) => Pin::new(io).poll_shutdown(cx),
+            Self::Tls(io) => Pin::new(io).poll_shutdown(cx),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Plain(io) => io.is_write_vectored(),
+            Self::Tls(io) => io.is_write_vectored(),
+        }
+    }
+
+    fn poll_write_vectored(self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(io) => Pin::new(io).poll_write_vectored(cx, bufs),
+            Self::Tls(io) => Pin::new(io).poll_write_vectored(cx, bufs),
+        }
+    }
+}
+
+impl Connection for StoreIo {
+    fn connected(&self) -> Connected {
+        match self {
+            Self::Plain(_) => Connected::new(),
+            Self::Tls(io) => {
+                let mut conn = Connected::new();
+                if io.inner().get_ref().1.alpn_protocol() == Some(b"h2") {
+                    conn = conn.negotiated_h2();
+                }
+                conn
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+struct StoreTlsClient {
+    connector: TlsConnector,
+    server_name_override: Option<ServerName<'static>>,
+}
+
+/// HTTP/2 connector for Thanos StoreAPI supporting plaintext h2c and `tokio-rustls` TLS/mTLS (ALPN `h2`).
+#[derive(Clone)]
+pub struct StoreConnector {
+    tls: Option<Arc<StoreTlsClient>>,
+}
+
+impl StoreConnector {
+    /// Construct a plaintext HTTP/2 (h2c) connector.
+    pub fn plaintext() -> Self {
+        Self { tls: None }
+    }
+
+    /// Construct a TLS/mTLS HTTP/2 connector backed by `tokio-rustls`.
+    pub fn with_tls(client_cfg: Arc<rustls::ClientConfig>, server_name_override: Option<ServerName<'static>>) -> Self {
+        Self { tls: Some(Arc::new(StoreTlsClient { connector: TlsConnector::from(client_cfg), server_name_override })) }
+    }
+}
+
+impl Service<Uri> for StoreConnector {
+    type Response = StoreIo;
+    type Error = io::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, dst: Uri) -> Self::Future {
+        let tls = self.tls.clone();
+        Box::pin(async move {
+            let raw_host = dst.host().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("URI '{dst}' missing host")))?;
+            let host = raw_host.trim_start_matches('[').trim_end_matches(']').to_owned();
+            let port = dst.port_u16().unwrap_or(if tls.is_some() || dst.scheme_str() == Some("https") { 443 } else { 80 });
+
+            let stream = TcpStream::connect((host.as_str(), port)).await?;
+            let _ = stream.set_nodelay(true);
+
+            if let Some(tls_client) = tls {
+                let server_name = match &tls_client.server_name_override {
+                    Some(sn) => sn.clone(),
+                    None => ServerName::try_from(host).map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid TLS server name: {err}")))?,
+                };
+                let tls_stream = tls_client.connector.connect(server_name, stream).await?;
+                Ok(StoreIo::Tls(TokioIo::new(Box::new(tls_stream))))
+            } else {
+                Ok(StoreIo::Plain(TokioIo::new(stream)))
+            }
+        })
+    }
+}
+
+type H2Client = Client<StoreConnector, Full<Bytes>>;
 
 /// Channel-backed HTTP/2 streaming body supporting both DATA frames and gRPC TRAILERS.
 struct ChannelBody {
@@ -349,14 +483,76 @@ async fn handle_label_values(client: &H2Client, upstream_base: &str, raw_body: B
 }
 
 /// Serve the Thanos StoreAPI gRPC LBAC filter on `listener` until `shutdown` completes.
+///
+/// Automatically enables inbound TLS/mTLS (with periodic disk hot-reload) when `sf.tls` is set,
+/// and upstream TLS/mTLS (ALPN `h2`, `X25519MLKEM768`) when `sf.upstream_url` starts with
+/// `https://` or `sf.upstream_tls` is configured.
 pub async fn serve_store_filter<F>(listener: TcpListener, config_swap: Arc<ArcSwap<Config>>, sf: StoreFilterConfig, shutdown: F) -> Result<(), StoreFilterError>
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let listen_addr = listener.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| sf.listen.clone());
-    info!(listen = %listen_addr, upstream = %sf.upstream_url, "seriesgate Thanos StoreAPI gRPC LBAC filter listening");
+    serve_store_filter_with_reload(listener, config_swap, sf, None, None, shutdown).await
+}
 
-    let client: H2Client = Client::builder(TokioExecutor::new()).http2_only(true).build_http();
+/// Serve the Thanos StoreAPI gRPC LBAC filter on `listener` with optional `SIGHUP`/broadcast TLS
+/// reload triggers and reload telemetry callback.
+pub async fn serve_store_filter_with_reload<F>(
+    listener: TcpListener,
+    config_swap: Arc<ArcSwap<Config>>,
+    sf: StoreFilterConfig,
+    reload_rx: Option<broadcast::Receiver<()>>,
+    on_tls_reload: Option<TlsReloadCallback>,
+    shutdown: F,
+) -> Result<(), StoreFilterError>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let use_upstream_tls = sf.upstream_url.starts_with("https://") || sf.upstream_tls.is_some();
+    let connector = if use_upstream_tls {
+        let up = sf.upstream_tls.as_ref();
+        let client_cfg = build_rustls_client_config_with_mtls(
+            up.and_then(|u| u.ca_file.as_deref()),
+            up.and_then(|u| u.client_cert_file.as_deref()),
+            up.and_then(|u| u.client_key_file.as_deref()),
+            vec![b"h2".to_vec()],
+        )
+        .map_err(|err| StoreFilterError::Tls(err.to_string()))?;
+
+        let server_name_override = match up.and_then(|u| u.server_name.as_deref()) {
+            Some(sn) => Some(
+                ServerName::try_from(sn.to_owned())
+                    .map_err(|err| StoreFilterError::InvalidConfig(format!("invalid store_filter.upstream_tls.server_name '{sn}': {err}")))?,
+            ),
+            None => None,
+        };
+        StoreConnector::with_tls(client_cfg, server_name_override)
+    } else {
+        StoreConnector::plaintext()
+    };
+
+    let inbound_tls: Option<(Arc<ArcSwap<TlsAcceptor>>, oneshot::Sender<()>, tokio::task::JoinHandle<()>)> = if let Some(tls_cfg) = &sf.tls {
+        let reloadable =
+            Arc::new(ReloadableTlsAcceptor::new(tls_cfg.clone(), vec![b"h2".to_vec()], on_tls_reload).map_err(|err| StoreFilterError::Tls(err.to_string()))?);
+        let acceptor_swap = reloadable.acceptor_handle();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let reload_task = tokio::spawn(Arc::clone(&reloadable).run_reload_loop(reload_rx, async move {
+            let _ = stop_rx.await;
+        }));
+        Some((acceptor_swap, stop_tx, reload_task))
+    } else {
+        None
+    };
+
+    let listen_addr = listener.local_addr().map(|a| a.to_string()).unwrap_or_else(|_| sf.listen.clone());
+    info!(
+        listen = %listen_addr,
+        upstream = %sf.upstream_url,
+        inbound_tls = inbound_tls.is_some(),
+        upstream_tls = use_upstream_tls,
+        "seriesgate Thanos StoreAPI gRPC LBAC filter listening"
+    );
+
+    let client: H2Client = Client::builder(TokioExecutor::new()).http2_only(true).build(connector);
     let sf = Arc::new(sf);
     tokio::pin!(shutdown);
 
@@ -374,18 +570,38 @@ where
                 let cfg_swap = Arc::clone(&config_swap);
                 let sf = Arc::clone(&sf);
                 let client = client.clone();
+                let acceptor: Option<Arc<TlsAcceptor>> = inbound_tls.as_ref().map(|(swap, _, _)| swap.load_full());
 
                 tokio::spawn(async move {
-                    let io = TokioIo::new(stream);
                     let svc = service_fn(move |req| {
                         handle_grpc_request(req, Arc::clone(&cfg_swap), Arc::clone(&sf), client.clone())
                     });
-                    if let Err(err) = http2::Builder::new(TokioExecutor::new()).serve_connection(io, svc).await {
-                        debug!(peer = %peer_addr, error = %err, "StoreAPI gRPC connection closed");
+                    if let Some(tls_acceptor) = acceptor {
+                        let tls_stream = match tls_acceptor.accept(stream).await {
+                            Ok(s) => s,
+                            Err(err) => {
+                                debug!(peer = %peer_addr, error = %err, "StoreAPI gRPC TLS handshake failed");
+                                return;
+                            }
+                        };
+                        let io = TokioIo::new(tls_stream);
+                        if let Err(err) = http2::Builder::new(TokioExecutor::new()).serve_connection(io, svc).await {
+                            debug!(peer = %peer_addr, error = %err, "StoreAPI gRPC TLS connection closed");
+                        }
+                    } else {
+                        let io = TokioIo::new(stream);
+                        if let Err(err) = http2::Builder::new(TokioExecutor::new()).serve_connection(io, svc).await {
+                            debug!(peer = %peer_addr, error = %err, "StoreAPI gRPC connection closed");
+                        }
                     }
                 });
             }
         }
+    }
+
+    if let Some((_, stop_tx, reload_task)) = inbound_tls {
+        let _ = stop_tx.send(());
+        let _ = reload_task.await;
     }
 
     Ok(())

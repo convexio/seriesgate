@@ -14,9 +14,14 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 prost.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 seriesgate-core.workspace = true
+seriesgate-identity.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
+tower.workspace = true
 tracing.workspace = true
 
 [lints]

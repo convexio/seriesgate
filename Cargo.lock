@@ -2204,6 +2204,8 @@ dependencies = [
  "prometheus-client",
  "prost",
  "reqwest",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "seriesgate-backfeed",
@@ -2261,6 +2263,7 @@ dependencies = [
 name = "seriesgate-identity"
 version = "0.4.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "http",
  "jsonwebtoken",
@@ -2276,6 +2279,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 
@@ -2318,9 +2322,14 @@ dependencies = [
  "hyper",
  "hyper-util",
  "prost",
+ "rustls",
+ "rustls-pki-types",
  "seriesgate-core",
+ "seriesgate-identity",
  "thiserror",
  "tokio",
+ "tokio-rustls",
+ "tower",
  "tracing",
 ]
 

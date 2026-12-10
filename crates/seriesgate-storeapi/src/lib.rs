@@ -9,4 +9,4 @@ pub mod proto;
 pub mod server;
 
 pub use filter::{dnf_clause_to_store_matchers, filter_series_response, merge_label_names, merge_label_values};
-pub use server::{StoreFilterError, serve_store_filter};
+pub use server::{StoreConnector, StoreFilterError, StoreIo, serve_store_filter, serve_store_filter_with_reload};
