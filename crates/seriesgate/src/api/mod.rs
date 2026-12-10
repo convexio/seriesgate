@@ -1,6 +1,7 @@
 //! Default-deny Prometheus / Thanos HTTP proxy API router and upstream dispatcher.
 
 pub mod admin;
+pub mod backfeed;
 pub mod filtered;
 pub mod metadata;
 pub mod query;
@@ -13,7 +14,7 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use serde_json::json;
 use seriesgate_core::{CallerClass, DnfPolicy, EndpointKind, MatchOp, PoolConfig, ResolvedAccess, RouteRule};
 use seriesgate_identity::{CallerIdentity, CallerKind, IdentityError};
@@ -49,6 +50,8 @@ pub fn proxy_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/status/tsdb", get(admin::handle_status_tsdb))
         .route("/api/v1/query_explain", get(admin::handle_query_explain).post(admin::handle_query_explain))
         .route("/api/v1/query_range_explain", get(admin::handle_query_range_explain).post(admin::handle_query_range_explain))
+        .route("/api/v1/write", post(backfeed::handle_write))
+        .route("/api/v1/push", post(backfeed::handle_push))
         .fallback(handle_default_deny)
         .with_state(state)
 }

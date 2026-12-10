@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arc_swap::{ArcSwap, Guard};
+use seriesgate_backfeed::BackfeedBridge;
 use seriesgate_core::Config;
 use seriesgate_identity::tls::build_reqwest_client;
 use seriesgate_identity::{CallerVerifier, GroupResolver, LdapGroupResolver, NoopGroupResolver};
@@ -18,6 +19,7 @@ pub struct RuntimeState {
     pub verifier: CallerVerifier,
     pub group_resolver: Arc<dyn GroupResolver>,
     pub pool_clients: BTreeMap<String, reqwest::Client>,
+    pub backfeed: Option<Arc<BackfeedBridge>>,
 }
 
 impl RuntimeState {
@@ -42,7 +44,13 @@ impl RuntimeState {
             pool_clients.insert(name.clone(), client);
         }
 
-        Ok(Self { config, verifier, group_resolver, pool_clients })
+        let backfeed = if config.backfeed.enabled {
+            Some(Arc::new(BackfeedBridge::new(config.backfeed.clone()).map_err(|err| format!("backfeed init: {err}"))?))
+        } else {
+            None
+        };
+
+        Ok(Self { config, verifier, group_resolver, pool_clients, backfeed })
     }
 }
 
