@@ -77,8 +77,8 @@ enum Command {
         /// Caller class (`interactive` or `alerting`).
         #[arg(long, value_enum, default_value_t = CliCaller::Interactive)]
         caller: CliCaller,
-        /// Group membership(s) for interactive explain (comma-separated or repeated).
-        #[arg(long, value_delimiter = ',')]
+        /// Group membership(s) for interactive explain (repeat `--group` for multiple groups / LDAP DNs).
+        #[arg(long = "group", alias = "groups")]
         groups: Vec<String>,
         /// Grafana alerting folder (`X-Rule-Folder`) for alerting explain.
         #[arg(long)]

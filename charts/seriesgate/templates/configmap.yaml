@@ -1,0 +1,11 @@
+{{- if not .Values.existingConfigSecret }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "seriesgate.fullname" . }}-config
+  labels:
+    {{- include "seriesgate.labels" . | nindent 4 }}
+data:
+  config.toml: |
+    {{- .Values.config | nindent 4 }}
+{{- end }}

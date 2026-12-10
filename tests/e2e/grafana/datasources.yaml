@@ -1,0 +1,15 @@
+apiVersion: 1
+
+datasources:
+  - name: Seriesgate-Thanos
+    type: prometheus
+    access: proxy
+    url: http://seriesgate:9090
+    isDefault: true
+    jsonData:
+      httpMethod: POST
+      prometheusType: Prometheus
+      sendUserHeader: true
+      httpHeaderName1: Authorization
+    secureJsonData:
+      httpHeaderValue1: Bearer e2e-proxy-read-token

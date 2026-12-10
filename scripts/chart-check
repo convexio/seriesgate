@@ -1,0 +1,83 @@
+#!/bin/sh
+# chart-check: validate Helm charts (charts/*) without a cluster.
+# Synced with ops/ci-kit/scripts/chart-check (default release name: seriesgate):
+#   1. `helm lint` against first ci/*-values.yaml (if present)
+#   2. `helm unittest` when a chart has `tests/`
+#   3. `helm template` + `kubeconform -strict` against Kubernetes + CRDs-catalog
+set -eu
+
+repo_root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
+charts_dir="$repo_root/charts"
+release_name="seriesgate"
+lint_strict=""
+skip_kubeconform=0
+k8s_version="${K8S_SCHEMA_VERSION:-1.33.0}"
+helm_bin="${HELM_BIN:-helm}"
+unittest_bin="${HELM_UNITTEST_BIN:-}"
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--charts-dir)       charts_dir="$2"; shift 2 ;;
+		--release-name)     release_name="$2"; shift 2 ;;
+		--strict)           lint_strict="--strict"; shift ;;
+		--skip-kubeconform) skip_kubeconform=1; shift ;;
+		--k8s-version)      k8s_version="$2"; shift 2 ;;
+		--)                 shift; break ;;
+		-*)                 echo "Unknown option: $1" >&2; exit 2 ;;
+		*)                  break ;;
+	esac
+done
+
+out="$(mktemp -d)"
+trap 'rm -rf "$out"' EXIT
+
+check_chart() {
+	chart="${1%/}"
+	[ -f "$chart/Chart.yaml" ] || return 0
+	first="$(find "$chart/ci" -maxdepth 1 -name '*-values.yaml' 2>/dev/null | sort | head -n 1 || true)"
+
+	if [ -n "$first" ]; then
+		if [ -n "$lint_strict" ]; then
+			"$helm_bin" lint --strict "$chart" -f "$first"
+		else
+			"$helm_bin" lint "$chart" -f "$first"
+		fi
+	else
+		if [ -n "$lint_strict" ]; then
+			"$helm_bin" lint --strict "$chart"
+		else
+			"$helm_bin" lint "$chart"
+		fi
+	fi
+
+	if [ -d "$chart/tests" ]; then
+		if [ -n "$unittest_bin" ]; then
+			"$unittest_bin" "$chart"
+		else
+			"$helm_bin" unittest "$chart"
+		fi
+	fi
+
+	if [ "$skip_kubeconform" -eq 0 ]; then
+		for values in "$chart"/ci/*-values.yaml; do
+			[ -f "$values" ] || continue
+			name="$(basename "$chart")-$(basename "$values" -values.yaml)"
+			"$helm_bin" template "$release_name" "$chart" -f "$values" >"$out/$name.yaml"
+			kubeconform -strict -summary -kubernetes-version "$k8s_version" -skip Route \
+				-schema-location default \
+				-schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+				"$out/$name.yaml"
+		done
+	fi
+}
+
+if [ $# -gt 0 ]; then
+	for c in "$@"; do
+		check_chart "$c"
+	done
+else
+	for c in "$charts_dir"/*/; do
+		[ -d "$c" ] || continue
+		check_chart "$c"
+	done
+fi
