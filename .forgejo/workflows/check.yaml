@@ -1,0 +1,124 @@
+name: Check
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - mq/main
+  workflow_dispatch:
+
+concurrency:
+  group: seriesgate-check-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/mq/main' }}
+
+env:
+  CI_CACHE_URL: http://ci-cache.forgejo-ci.svc.cluster.local:8080/seriesgate
+
+jobs:
+  plan:
+    name: Plan Scope & Tree Reuse
+    runs-on: ci-kata
+    outputs:
+      tree_sha: ${{ steps.verified_tree.outputs.tree_sha }}
+      skip_check: ${{ steps.verified_tree.outputs.skip_check }}
+      rust_changed: ${{ steps.scope.outputs.rust_changed }}
+    steps:
+      - name: Checkout repository
+        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/git-checkout@main
+        with:
+          token: ${{ github.token }}
+          fetch_depth: "50"
+
+      - name: Plan verified-tree reuse
+        id: verified_tree
+        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/verified-tree-plan@main
+        with:
+          token: ${{ github.token }}
+          ci_cache_url: ${{ env.CI_CACHE_URL }}
+
+      - name: Compute PR path scope
+        id: scope
+        env:
+          REPO_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          rust_changed="true"
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ -n "${GITHUB_BASE_REF:-}" ]; then
+            auth="$(printf 'x-access-token:%s' "$REPO_TOKEN" | base64 | tr -d '\n')"
+            if git -c "http.${GITHUB_SERVER_URL}/.extraheader=Authorization: Basic ${auth}" \
+              fetch --no-tags --depth=50 origin "${GITHUB_BASE_REF}:refs/remotes/origin/${GITHUB_BASE_REF}" 2>/dev/null; then
+              changed="$(git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" 2>/dev/null || true)"
+              if [ -n "$changed" ]; then
+                if ! printf '%s\n' "$changed" | grep -Evq '^(docs/|README\.md|AGENTS\.md|CLAUDE\.md|LICENSE|\.forgejo/CODEOWNERS)'; then
+                  rust_changed="false"
+                fi
+              fi
+            fi
+          fi
+          echo "rust_changed=$rust_changed" >> "$GITHUB_OUTPUT"
+          echo "Scope: skip_check=${{ steps.verified_tree.outputs.skip_check }} rust_changed=$rust_changed"
+
+  secrets:
+    name: Secrets
+    needs: [plan]
+    if: needs.plan.outputs.skip_check != 'true'
+    uses: ops/ci-kit/.forgejo/workflows/secrets.yaml@main
+
+  rust-check:
+    name: Rust Check (Linux)
+    needs: [plan]
+    if: needs.plan.outputs.skip_check != 'true' && needs.plan.outputs.rust_changed == 'true'
+    runs-on: ci-kata-large
+    container:
+      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/rust-ci:main-1092@sha256:4635cecf78fc8b1067e4eedbe8072a22a05bbdbeb12c06e3c61e1e6efb1f57e2
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_HOME: /tmp/cargo
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      RUSTC_WRAPPER: /opt/rust-ci/bin/sccache
+      SCCACHE_WEBDAV_ENDPOINT: http://ci-cache.forgejo-ci.svc.cluster.local:8080/seriesgate/sccache
+      SCCACHE_WEBDAV_DISABLE_CREATE_DIR: "true"
+    steps:
+      - name: Checkout repository
+        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/git-checkout@main
+        with:
+          token: ${{ github.token }}
+
+      - name: Run rustfmt, cargo-deny, clippy, and nextest
+        run: |
+          set -eu
+          mkdir -p "$CARGO_HOME"
+          lock_key="$(sha256sum Cargo.lock | cut -c1-16)"
+          cargo_cache_url="${CI_CACHE_URL}/cargo-home/${lock_key}.tar.zst"
+          cargo_hit="0"
+          if curl -fsS --max-time 15 "$cargo_cache_url" | tar --zstd -xf - -C "$CARGO_HOME" 2>/dev/null; then
+            cargo_hit="1"
+          fi
+          sccache --zero-stats || true
+          cargo fmt --all --check
+          cargo deny check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo-nextest nextest run --workspace --locked
+          sccache --show-stats || true
+          if [ "$cargo_hit" = "0" ]; then
+            tar --zstd -cf /tmp/cargo-home.tar.zst -C "$CARGO_HOME" registry 2>/dev/null \
+              && curl -fsS --max-time 30 -T /tmp/cargo-home.tar.zst "$cargo_cache_url" >/dev/null 2>&1 || true
+          fi
+
+  check:
+    name: Check
+    needs: [plan, secrets, rust-check]
+    if: always() && needs.plan.result == 'success' && (needs.secrets.result == 'success' || needs.secrets.result == 'skipped') && (needs.rust-check.result == 'success' || needs.rust-check.result == 'skipped')
+    runs-on: ci-kata
+    steps:
+      - name: Record verified tree hint
+        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/verified-tree-record@main
+        with:
+          tree_sha: ${{ needs.plan.outputs.tree_sha }}
+          ci_cache_url: ${{ env.CI_CACHE_URL }}
+          label: All seriesgate checks passed
+          skip_check: ${{ needs.plan.outputs.skip_check }}
