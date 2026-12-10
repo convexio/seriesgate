@@ -2,7 +2,7 @@
 
 All notable changes to Seriesgate are documented in this file.
 
-## Unreleased (`v0.4.0` → `v1.0.0-rc.1`)
+## `v0.4.0` — 2026-12-10
 
 ### Added
 - **Cross-tier range-query splitting & matrix stitching (`[split]`):** Step-aligned non-overlapping cold/hot fan-out across Receive-only operational and Store Gateway analytical Thanos pools with hot-wins overlap deduplication, `seriesgate_split_queries_total` metrics, and `split_plan` in `seriesgate explain`.

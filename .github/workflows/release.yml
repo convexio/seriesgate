@@ -78,8 +78,19 @@ jobs:
           set -eu
           TAG="${GITHUB_REF_NAME#v}"
           IMAGE="${REGISTRY}/${IMAGE_NAME,,}"
+          chmod 0755 dist/seriesgate-linux-amd64 dist/seriesgate-linux-arm64
+          cat <<'EOF' > /tmp/Dockerfile.release
+          FROM gcr.io/distroless/cc-debian12:nonroot
+          ARG TARGETARCH
+          COPY dist/seriesgate-linux-${TARGETARCH} /usr/local/bin/seriesgate
+          USER 65532:65532
+          EXPOSE 9090 9091 10901
+          ENTRYPOINT ["/usr/local/bin/seriesgate"]
+          CMD ["serve", "--config", "/etc/seriesgate/config.toml"]
+          EOF
           docker buildx build \
             --platform linux/amd64,linux/arm64 \
+            --file /tmp/Dockerfile.release \
             --push \
             --metadata-file /tmp/oci-meta.json \
             --label "org.opencontainers.image.title=Seriesgate" \

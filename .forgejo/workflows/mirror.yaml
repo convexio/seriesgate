@@ -1,0 +1,44 @@
+name: Mirror GitHub
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "*"
+  workflow_dispatch:
+
+concurrency:
+  group: seriesgate-mirror
+  cancel-in-progress: false
+
+jobs:
+  mirror-github:
+    name: Mirror to GitHub
+    runs-on: ci-kata
+    container:
+      image: docker.io/library/rust:1.92.0-bookworm@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2
+    steps:
+      - name: Mirror refs to GitHub
+        env:
+          REPO_TOKEN: ${{ github.token }}
+          MIRROR_SSH_KEY_B64: ${{ secrets.MIRROR_SSH_KEY_B64 }}
+        run: |
+          set -eu
+          if [ -z "$MIRROR_SSH_KEY_B64" ]; then
+            echo "MIRROR_SSH_KEY_B64 secret is not configured; skipping GitHub mirror push."
+            exit 0
+          fi
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          auth="$(printf 'x-access-token:%s' "$REPO_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.${GITHUB_SERVER_URL}/.extraheader=Authorization: Basic ${auth}" \
+            fetch --tags origin '+refs/heads/main:refs/heads/main'
+          key_dir="$(mktemp -d)"
+          trap 'rm -rf "$key_dir"' EXIT
+          printf '%s' "$MIRROR_SSH_KEY_B64" | base64 -d > "$key_dir/deploy_key"
+          chmod 0600 "$key_dir/deploy_key"
+          export GIT_SSH_COMMAND="ssh -i $key_dir/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          git remote remove github 2>/dev/null || true
+          git remote add github ssh://git@ssh.github.com:443/convexio/seriesgate.git
+          git push --prune github 'refs/heads/main:refs/heads/main' 'refs/tags/*:refs/tags/*'
