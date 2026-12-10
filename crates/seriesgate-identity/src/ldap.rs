@@ -14,10 +14,23 @@ use tokio::sync::Mutex;
 use crate::IdentityError;
 use crate::tls::build_rustls_client_config;
 
+/// Result of resolving group memberships for a principal, including cache hit telemetry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupLookup {
+    pub groups: Vec<String>,
+    pub cache_hit: bool,
+}
+
 /// Resolves group memberships for an authenticated principal.
 #[async_trait]
 pub trait GroupResolver: Send + Sync {
     async fn resolve_groups(&self, principal: &str) -> Result<Vec<String>, IdentityError>;
+
+    /// Resolve group memberships and report whether the result was served from cache.
+    async fn resolve_groups_with_meta(&self, principal: &str) -> Result<GroupLookup, IdentityError> {
+        let groups = self.resolve_groups(principal).await?;
+        Ok(GroupLookup { groups, cache_hit: false })
+    }
 }
 
 /// Resolver returning no groups (used when groups come exclusively from JWT claims).
@@ -185,11 +198,15 @@ impl LdapGroupResolver {
 #[async_trait]
 impl GroupResolver for LdapGroupResolver {
     async fn resolve_groups(&self, principal: &str) -> Result<Vec<String>, IdentityError> {
+        Ok(self.resolve_groups_with_meta(principal).await?.groups)
+    }
+
+    async fn resolve_groups_with_meta(&self, principal: &str) -> Result<GroupLookup, IdentityError> {
         let now = Instant::now();
         if let Some(entry) = self.cache.get(principal).await
             && entry.expires_at > now
         {
-            return Ok(entry.groups);
+            return Ok(GroupLookup { groups: entry.groups, cache_hit: true });
         }
 
         match self.query_directory(principal).await {
@@ -198,14 +215,14 @@ impl GroupResolver for LdapGroupResolver {
                 groups.dedup();
                 let ttl = if groups.is_empty() { self.cfg.negative_cache_ttl.as_std() } else { self.cfg.cache_ttl.as_std() };
                 self.cache.insert(principal.to_owned(), CachedEntry { groups: groups.clone(), expires_at: Instant::now() + ttl }).await;
-                Ok(groups)
+                Ok(GroupLookup { groups, cache_hit: false })
             }
             Err(err) => {
                 if self.cfg.fail_closed {
                     Err(err)
                 } else {
                     tracing::warn!(principal, error = %err, "LDAP lookup failed; fail_closed=false returning empty group list");
-                    Ok(Vec::new())
+                    Ok(GroupLookup { groups: Vec::new(), cache_hit: false })
                 }
             }
         }

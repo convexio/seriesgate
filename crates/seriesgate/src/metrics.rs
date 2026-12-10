@@ -74,6 +74,9 @@ pub struct Metrics {
     pub backfeed_duplicates_suppressed_total: Counter,
     pub remote_polls_total: Family<ReloadLabels, Counter>,
     pub remote_heartbeats_total: Family<ReloadLabels, Counter>,
+    pub ldap_lookups_total: Family<ReloadLabels, Counter>,
+    pub ldap_cache_hits_total: Counter,
+    pub ldap_lookup_duration_seconds: Histogram,
     total_requests_atomic: AtomicU64,
     total_rbac_denied_atomic: AtomicU64,
     total_upstream_errors_atomic: AtomicU64,
@@ -121,6 +124,15 @@ impl Metrics {
         let remote_heartbeats_total = Family::<ReloadLabels, Counter>::default();
         registry.register("seriesgate_remote_heartbeats", "Remote control-plane heartbeat outcomes", remote_heartbeats_total.clone());
 
+        let ldap_lookups_total = Family::<ReloadLabels, Counter>::default();
+        registry.register("seriesgate_ldap_lookups", "Directory group lookup outcomes (ok, cache_hit, error)", ldap_lookups_total.clone());
+
+        let ldap_cache_hits_total = Counter::default();
+        registry.register("seriesgate_ldap_cache_hits", "Directory group lookups served from local cache", ldap_cache_hits_total.clone());
+
+        let ldap_lookup_duration_seconds = Histogram::new(exponential_buckets(0.001, 2.0, 14));
+        registry.register("seriesgate_ldap_lookup_duration_seconds", "Directory group lookup latency in seconds", ldap_lookup_duration_seconds.clone());
+
         Self {
             registry,
             requests_total,
@@ -134,9 +146,21 @@ impl Metrics {
             backfeed_duplicates_suppressed_total,
             remote_polls_total,
             remote_heartbeats_total,
+            ldap_lookups_total,
+            ldap_cache_hits_total,
+            ldap_lookup_duration_seconds,
             total_requests_atomic: AtomicU64::new(0),
             total_rbac_denied_atomic: AtomicU64::new(0),
             total_upstream_errors_atomic: AtomicU64::new(0),
+        }
+    }
+
+    pub fn observe_ldap_lookup(&self, result: &str, cache_hit: bool, duration_secs: f64) {
+        self.ldap_lookups_total.get_or_create(&ReloadLabels { result: result.to_owned() }).inc();
+        if cache_hit {
+            self.ldap_cache_hits_total.inc();
+        } else {
+            self.ldap_lookup_duration_seconds.observe(duration_secs);
         }
     }
 

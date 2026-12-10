@@ -22,6 +22,7 @@ use tracing::info;
 
 use crate::params::ParamMap;
 use crate::state::{AppState, RuntimeState};
+use crate::trace::TraceContext;
 
 /// Authenticated and policy-resolved caller context for a single HTTP request.
 #[derive(Debug, Clone)]
@@ -29,6 +30,7 @@ pub struct AuthorizedCaller {
     pub identity: CallerIdentity,
     pub caller_class: CallerClass,
     pub access: ResolvedAccess,
+    pub trace: TraceContext,
 }
 
 /// Build the main Prometheus / Thanos HTTP proxy router (`listen`).
@@ -75,27 +77,38 @@ pub async fn authenticate_and_resolve(
         }
     };
 
+    let trace = TraceContext::from_headers_or_new(headers);
+
     match &identity.kind {
         CallerKind::Interactive => {
             let groups = match &identity.token_groups {
                 Some(g) => g.clone(),
-                None => match runtime.group_resolver.resolve_groups(&identity.principal).await {
-                    Ok(g) => g,
-                    Err(IdentityError::Ldap(msg)) => {
-                        state.metrics.inc_rbac("ldap_error");
-                        return Err(prom_error(StatusCode::SERVICE_UNAVAILABLE, "internal", format!("group resolution failed: {msg}")));
+                None => {
+                    let ldap_started = Instant::now();
+                    match runtime.group_resolver.resolve_groups_with_meta(&identity.principal).await {
+                        Ok(lookup) => {
+                            let result_label = if lookup.cache_hit { "cache_hit" } else { "ok" };
+                            state.metrics.observe_ldap_lookup(result_label, lookup.cache_hit, ldap_started.elapsed().as_secs_f64());
+                            lookup.groups
+                        }
+                        Err(IdentityError::Ldap(msg)) => {
+                            state.metrics.observe_ldap_lookup("error", false, ldap_started.elapsed().as_secs_f64());
+                            state.metrics.inc_rbac("ldap_error");
+                            return Err(prom_error(StatusCode::SERVICE_UNAVAILABLE, "internal", format!("group resolution failed: {msg}")));
+                        }
+                        Err(err) => {
+                            state.metrics.observe_ldap_lookup("error", false, ldap_started.elapsed().as_secs_f64());
+                            state.metrics.inc_rbac("ldap_error");
+                            return Err(prom_error(StatusCode::SERVICE_UNAVAILABLE, "internal", err.to_string()));
+                        }
                     }
-                    Err(err) => {
-                        state.metrics.inc_rbac("ldap_error");
-                        return Err(prom_error(StatusCode::SERVICE_UNAVAILABLE, "internal", err.to_string()));
-                    }
-                },
+                }
             };
 
             let access =
                 runtime.config.resolve_access_for_groups(&groups).map_err(|err| prom_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", err.to_string()))?;
 
-            Ok(AuthorizedCaller { identity, caller_class: CallerClass::Interactive, access })
+            Ok(AuthorizedCaller { identity, caller_class: CallerClass::Interactive, access, trace })
         }
         CallerKind::Alerting { rule_folder, .. } => {
             let access = if let Some(folder) = rule_folder {
@@ -111,7 +124,7 @@ pub async fn authenticate_and_resolve(
                 ));
             };
 
-            Ok(AuthorizedCaller { identity, caller_class: CallerClass::Alerting, access })
+            Ok(AuthorizedCaller { identity, caller_class: CallerClass::Alerting, access, trace })
         }
         CallerKind::WriteClient { .. } => {
             state.metrics.inc_rbac("deny");
@@ -216,7 +229,11 @@ pub async fn send_to_pool(
         client.get(full_url)
     };
 
-    let req_builder = req_builder.header("THANOS-TENANT", &lbac_hash).header(header::ACCEPT, "application/json");
+    let mut req_builder =
+        req_builder.header("THANOS-TENANT", &lbac_hash).header(header::ACCEPT, "application/json").header("traceparent", &caller.trace.traceparent);
+    if let Some(ts) = &caller.trace.tracestate {
+        req_builder = req_builder.header("tracestate", ts);
+    }
 
     state.metrics.inc_dispatch(&route.name, &route.pool);
 
@@ -247,6 +264,7 @@ pub async fn send_to_pool(
     state.metrics.observe_request(endpoint_label(endpoint), &route.pool, status, elapsed.as_secs_f64());
 
     info!(
+        trace_id = %caller.trace.trace_id,
         principal = %caller.identity.principal,
         caller_class = ?caller.caller_class,
         endpoint = endpoint_label(endpoint),

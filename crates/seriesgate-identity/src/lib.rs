@@ -8,7 +8,7 @@ pub mod tls;
 use thiserror::Error;
 
 pub use caller::{CallerIdentity, CallerKind, CallerVerifier, JwksVerifier, PeerIdentity};
-pub use ldap::{GroupResolver, LdapGroupResolver, NoopGroupResolver, StaticGroupResolver, escape_ldap_filter};
+pub use ldap::{GroupLookup, GroupResolver, LdapGroupResolver, NoopGroupResolver, StaticGroupResolver, escape_ldap_filter};
 
 /// Error returned during caller verification or directory group resolution.
 #[derive(Debug, Error)]
