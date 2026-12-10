@@ -12,7 +12,7 @@ pub mod secrets;
 
 pub use config::{
     AccessPolicy, AlertingAuthConfig, AuthConfig, AuthMode, BackfeedConfig, BackfeedDedupMode, BackfeedRoute, Config, ConfigError, GuardrailsConfig,
-    LdapConfig, LdapSchema, OidcConfig, PoolConfig, RemoteConfig, ResolvedAccess, RoutePredicate, RouteRule, ServerTlsConfig, TrustedHeaderConfig,
+    LdapConfig, LdapSchema, OidcConfig, PoolConfig, RemoteConfig, ResolvedAccess, RoutePredicate, RouteRule, ServerTlsConfig, SplitConfig, TrustedHeaderConfig,
 };
 pub use dnf::{ConjunctiveClause, DnfPolicy, PruneOutcome};
 pub use duration::{DurationError, PromDuration};

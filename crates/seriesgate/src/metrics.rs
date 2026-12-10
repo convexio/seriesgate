@@ -77,6 +77,7 @@ pub struct Metrics {
     pub ldap_lookups_total: Family<ReloadLabels, Counter>,
     pub ldap_cache_hits_total: Counter,
     pub ldap_lookup_duration_seconds: Histogram,
+    pub split_queries_total: Family<ReloadLabels, Counter>,
     total_requests_atomic: AtomicU64,
     total_rbac_denied_atomic: AtomicU64,
     total_upstream_errors_atomic: AtomicU64,
@@ -133,6 +134,9 @@ impl Metrics {
         let ldap_lookup_duration_seconds = Histogram::new(exponential_buckets(0.001, 2.0, 14));
         registry.register("seriesgate_ldap_lookup_duration_seconds", "Directory group lookup latency in seconds", ldap_lookup_duration_seconds.clone());
 
+        let split_queries_total = Family::<ReloadLabels, Counter>::default();
+        registry.register("seriesgate_split_queries", "Cross-tier range-query split & stitch outcomes", split_queries_total.clone());
+
         Self {
             registry,
             requests_total,
@@ -149,10 +153,15 @@ impl Metrics {
             ldap_lookups_total,
             ldap_cache_hits_total,
             ldap_lookup_duration_seconds,
+            split_queries_total,
             total_requests_atomic: AtomicU64::new(0),
             total_rbac_denied_atomic: AtomicU64::new(0),
             total_upstream_errors_atomic: AtomicU64::new(0),
         }
+    }
+
+    pub fn inc_split_query(&self, result: &str) {
+        self.split_queries_total.get_or_create(&ReloadLabels { result: result.to_owned() }).inc();
     }
 
     pub fn observe_ldap_lookup(&self, result: &str, cache_hit: bool, duration_secs: f64) {

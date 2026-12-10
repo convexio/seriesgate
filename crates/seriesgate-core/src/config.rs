@@ -54,6 +54,10 @@ pub struct Config {
     #[serde(default)]
     pub routes: Vec<RouteRule>,
 
+    /// Optional cross-tier range-query splitting & matrix stitching across hot/cold pools.
+    #[serde(default)]
+    pub split: Option<SplitConfig>,
+
     /// Global deny matchers intersected into every non-admin access policy.
     #[serde(default)]
     pub global_deny: BTreeMap<String, String>,
@@ -414,6 +418,27 @@ pub struct BackfeedRoute {
     pub tenant: String,
 }
 
+/// Cross-tier range-query splitting & matrix stitching configuration (`[split]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitConfig {
+    /// Enable cross-tier splitting for `/api/v1/query_range` spanning `boundary_age`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Age relative to `now` separating `cold_pool` (older) and `hot_pool` (recent), e.g. `24h` or `9d`.
+    pub boundary_age: PromDuration,
+    /// Pool serving timestamps `>= split_ts` (e.g. Receive-only operational tier).
+    pub hot_pool: String,
+    /// Pool serving timestamps `< split_ts` (e.g. Store Gateway analytical tier).
+    pub cold_pool: String,
+    /// Minimum requested `[start, end]` span before splitting triggers (default `1h`).
+    #[serde(default = "default_min_split_span")]
+    pub min_split_span: PromDuration,
+}
+
+fn default_min_split_span() -> PromDuration {
+    PromDuration::from_secs(3_600)
+}
+
 /// Optional open HTTP remote-config pull & heartbeat settings (Phase 2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteConfig {
@@ -534,6 +559,23 @@ impl Config {
                 && !matches!(engine.as_str(), "thanos" | "prometheus")
             {
                 return Err(ConfigError::Validation(format!("pool '{name}' engine must be 'thanos' or 'prometheus'")));
+            }
+        }
+
+        if let Some(split) = &self.split
+            && split.enabled
+        {
+            if split.boundary_age.is_zero() {
+                return Err(ConfigError::Validation("split.boundary_age must be greater than zero".to_owned()));
+            }
+            if !self.pools.contains_key(&split.hot_pool) {
+                return Err(ConfigError::Validation(format!("split.hot_pool references unknown pool '{}'", split.hot_pool)));
+            }
+            if !self.pools.contains_key(&split.cold_pool) {
+                return Err(ConfigError::Validation(format!("split.cold_pool references unknown pool '{}'", split.cold_pool)));
+            }
+            if split.hot_pool == split.cold_pool {
+                return Err(ConfigError::Validation("split.hot_pool and split.cold_pool must refer to different pools".to_owned()));
             }
         }
 
