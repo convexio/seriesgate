@@ -2,6 +2,16 @@
 
 All notable changes to Seriesgate are documented in this file.
 
+## `v0.5.0` — 2026-12-10
+
+### Added
+- **Post-quantum hybrid TLS (`X25519MLKEM768`):** Enabled `rustls` `prefer-post-quantum` with `aws-lc-rs` across inbound HTTPS/mTLS, StoreAPI HTTP/2 TLS/mTLS, and outbound Thanos/LDAP clients (RFC 10024).
+- **Live TLS certificate, key, and client-CA hot-reload:** `ReloadableTlsAcceptor` (`ArcSwap`) reloads cert/key/CA bundles on periodic SHA-256 content-fingerprint polling (`[tls].reload_interval`, default `30s`, `cert-manager` symlink-safe) and `SIGHUP`, preserving the last valid acceptor on error with `seriesgate_tls_reloads_total{result="ok|error"}`.
+- **StoreAPI gRPC inbound & upstream TLS/mTLS:** Optional `[store_filter.tls]` and `[store_filter.upstream_tls]` over HTTP/2 (`h2` ALPN, `X25519MLKEM768`).
+- **Helm chart `v0.5.0` production parity & Grafana dashboard:** Added `mode`, `tls`, `storeFilter`, `remoteConfig` (token secret + writable `emptyDir` cache under `readOnlyRootFilesystem: true`), `networkPolicy`, and `prometheusRule` templates to `charts/seriesgate/`, plus an official 23-panel Grafana overview dashboard (`dashboards/seriesgate-overview.json`).
+- **Synthetic `ALERTS_FOR_STATE` derivation:** Optional `backfeed.synthesize_alerts_for_state` + `alerts_for_state_ttl` tracks first-seen firing timestamps per alert fingerprint and emits companion `ALERTS_FOR_STATE` series (including `StaleNaN` transitions) to Thanos Receive.
+- **Adversarial robustness & operator guides:** Expanded adversarial PromQL property tests and StoreAPI protobuf framing tests (hardening truncated trailing upstream frames), refreshed `docs/roadmap.md`, and added `docs/getting-started.md`, `docs/rbac-cookbook.md`, `docs/backfeed-guide.md`, and `docs/deployment-topologies.md`.
+
 ## `v0.4.0` — 2026-12-10
 
 ### Added
