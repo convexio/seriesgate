@@ -1,10 +1,17 @@
-use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
-use seriesgate_core::Config;
+use seriesgate::api::proxy_router;
+use seriesgate::explain::{ExplainRequest, explain_query, format_explain_text};
+use seriesgate::metrics::metrics_router;
+use seriesgate::state::{AppState, RuntimeState, load_config_file};
+use seriesgate_core::{CallerClass, EndpointKind};
+use tokio::net::TcpListener;
+use tracing::{error, info};
+use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(name = "seriesgate", version, about = "Thanos query router, LDAP/OIDC LBAC proxy, and Grafana alert backfeed bridge")]
@@ -19,6 +26,38 @@ enum OutputFormat {
     Json,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliCaller {
+    Interactive,
+    Alerting,
+}
+
+impl From<CliCaller> for CallerClass {
+    fn from(value: CliCaller) -> Self {
+        match value {
+            CliCaller::Interactive => Self::Interactive,
+            CliCaller::Alerting => Self::Alerting,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliEndpoint {
+    Query,
+    QueryRange,
+    QueryExemplars,
+}
+
+impl From<CliEndpoint> for EndpointKind {
+    fn from(value: CliEndpoint) -> Self {
+        match value {
+            CliEndpoint::Query => Self::Query,
+            CliEndpoint::QueryRange => Self::QueryRange,
+            CliEndpoint::QueryExemplars => Self::QueryExemplars,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Validate a Seriesgate TOML configuration file and exit.
@@ -30,7 +69,46 @@ enum Command {
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
     },
-    /// Run the Seriesgate HTTP proxy (wired in PR 4).
+    /// Dry-run policy resolution, PromQL rewriting, AST window analysis, and pool routing.
+    Explain {
+        /// Path to the TOML configuration file.
+        #[arg(short, long)]
+        config: PathBuf,
+        /// Caller class (`interactive` or `alerting`).
+        #[arg(long, value_enum, default_value_t = CliCaller::Interactive)]
+        caller: CliCaller,
+        /// Group membership(s) for interactive explain (comma-separated or repeated).
+        #[arg(long, value_delimiter = ',')]
+        groups: Vec<String>,
+        /// Grafana alerting folder (`X-Rule-Folder`) for alerting explain.
+        #[arg(long)]
+        folder: Option<String>,
+        /// Prometheus endpoint type.
+        #[arg(long, value_enum, default_value_t = CliEndpoint::QueryRange)]
+        endpoint: CliEndpoint,
+        /// PromQL expression to evaluate.
+        #[arg(short, long)]
+        query: String,
+        /// Query start timestamp (Unix seconds or RFC 3339).
+        #[arg(long)]
+        start: Option<String>,
+        /// Query end timestamp (Unix seconds or RFC 3339).
+        #[arg(long)]
+        end: Option<String>,
+        /// Query step (seconds or Prometheus duration).
+        #[arg(long)]
+        step: Option<String>,
+        /// Lookback delta override (default `5m`).
+        #[arg(long)]
+        lookback_delta: Option<String>,
+        /// Reference wall-clock timestamp for deterministic age calculations.
+        #[arg(long)]
+        now: Option<String>,
+        /// Output format (`text` or `json`).
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+    },
+    /// Run the Seriesgate HTTP proxy and self-metrics servers.
     Serve {
         /// Path to the TOML configuration file.
         #[arg(short, long)]
@@ -53,52 +131,169 @@ struct CheckSummary {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Command::CheckConfig { config, format } => match load_config(&config) {
-            Ok(cfg) => {
-                let summary = CheckSummary {
-                    status: "ok",
-                    listen: cfg.listen,
-                    metrics_listen: cfg.metrics_listen,
-                    pools: cfg.pools.len(),
-                    routes: cfg.routes.len(),
-                    policies: cfg.policies.len(),
-                    ldap_enabled: cfg.ldap.is_some(),
-                    backfeed_enabled: cfg.backfeed.enabled,
-                };
-                match format {
-                    OutputFormat::Text => println!(
-                        "ok: {} pool(s), {} route(s), {} policy(ies) (listen={}, ldap={}, backfeed={})",
-                        summary.pools, summary.routes, summary.policies, summary.listen, summary.ldap_enabled, summary.backfeed_enabled
-                    ),
-                    OutputFormat::Json => match serde_json::to_string_pretty(&summary) {
-                        Ok(json) => println!("{json}"),
-                        Err(err) => {
-                            eprintln!("error: failed to serialize summary: {err}");
-                            return ExitCode::FAILURE;
-                        }
-                    },
-                }
-                ExitCode::SUCCESS
-            }
-            Err(msg) => {
-                eprintln!("error: {msg}");
-                ExitCode::FAILURE
-            }
-        },
-        Command::Serve { config } => match load_config(&config) {
-            Ok(_) => {
-                eprintln!("seriesgate serve HTTP runtime will be wired in PR 4; see docs/roadmap.md");
-                ExitCode::FAILURE
-            }
-            Err(msg) => {
-                eprintln!("error: {msg}");
-                ExitCode::FAILURE
-            }
-        },
+        Command::CheckConfig { config, format } => run_check_config(&config, format),
+        Command::Explain { config, caller, groups, folder, endpoint, query, start, end, step, lookback_delta, now, format } => {
+            let req = ExplainRequest { caller: caller.into(), groups, folder, endpoint: endpoint.into(), query, start, end, step, lookback_delta, now };
+            run_explain(&config, &req, format)
+        }
+        Command::Serve { config } => run_serve(config),
     }
 }
 
-fn load_config(path: &PathBuf) -> Result<Config, String> {
-    let raw = fs::read_to_string(path).map_err(|err| format!("failed to read {}: {err}", path.display()))?;
-    Config::from_toml_str(&raw).map_err(|err| err.to_string())
+fn run_check_config(path: &Path, format: OutputFormat) -> ExitCode {
+    match load_config_file(path) {
+        Ok(cfg) => {
+            let summary = CheckSummary {
+                status: "ok",
+                listen: cfg.listen,
+                metrics_listen: cfg.metrics_listen,
+                pools: cfg.pools.len(),
+                routes: cfg.routes.len(),
+                policies: cfg.policies.len(),
+                ldap_enabled: cfg.ldap.is_some(),
+                backfeed_enabled: cfg.backfeed.enabled,
+            };
+            match format {
+                OutputFormat::Text => println!(
+                    "ok: {} pool(s), {} route(s), {} policy(ies) (listen={}, ldap={}, backfeed={})",
+                    summary.pools, summary.routes, summary.policies, summary.listen, summary.ldap_enabled, summary.backfeed_enabled
+                ),
+                OutputFormat::Json => match serde_json::to_string_pretty(&summary) {
+                    Ok(json) => println!("{json}"),
+                    Err(err) => {
+                        eprintln!("error: failed to serialize summary: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+            }
+            ExitCode::SUCCESS
+        }
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_explain(path: &Path, req: &ExplainRequest, format: OutputFormat) -> ExitCode {
+    let cfg = match load_config_file(path) {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match explain_query(&cfg, req) {
+        Ok(report) => {
+            match format {
+                OutputFormat::Text => print!("{}", format_explain_text(&report)),
+                OutputFormat::Json => match serde_json::to_string_pretty(&report) {
+                    Ok(json) => println!("{json}"),
+                    Err(err) => {
+                        eprintln!("error: failed to serialize explain report: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+            }
+            ExitCode::SUCCESS
+        }
+        Err(msg) => {
+            eprintln!("error: {msg}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_serve(config_path: PathBuf) -> ExitCode {
+    tracing_subscriber::fmt().with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))).json().init();
+
+    let cfg = match load_config_file(&config_path) {
+        Ok(c) => c,
+        Err(msg) => {
+            error!(error = %msg, path = %config_path.display(), "failed to load configuration");
+            return ExitCode::FAILURE;
+        }
+    };
+    let listen_addr = cfg.listen.clone();
+    let metrics_addr = cfg.metrics_listen.clone();
+
+    let runtime = match RuntimeState::from_config(cfg) {
+        Ok(r) => r,
+        Err(msg) => {
+            error!(error = %msg, "failed to initialize seriesgate runtime");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(err) => {
+            error!(error = %err, "failed to build tokio runtime");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match rt.block_on(serve_async(Arc::new(AppState::new(runtime, Some(config_path))), listen_addr, metrics_addr)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            error!(error = %err, "seriesgate server exited with error");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn serve_async(state: Arc<AppState>, listen_addr: String, metrics_addr: String) -> Result<(), String> {
+    let proxy_listener = TcpListener::bind(&listen_addr).await.map_err(|err| format!("failed to bind {listen_addr}: {err}"))?;
+    let metrics_listener = TcpListener::bind(&metrics_addr).await.map_err(|err| format!("failed to bind {metrics_addr}: {err}"))?;
+
+    info!(listen = %listen_addr, metrics_listen = %metrics_addr, "seriesgate listening");
+
+    // Spawn SIGHUP hot-reload watcher on Unix.
+    #[cfg(unix)]
+    {
+        let reload_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let Ok(mut sighup) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) else {
+                return;
+            };
+            while sighup.recv().await.is_some() {
+                match reload_state.reload_from_disk() {
+                    Ok(()) => info!("reloaded seriesgate configuration via SIGHUP"),
+                    Err(err) => error!(error = %err, "SIGHUP reload failed; retaining last-known-good configuration"),
+                }
+            }
+        });
+    }
+
+    let proxy_app = proxy_router(Arc::clone(&state));
+    let metrics_app = metrics_router(state);
+
+    let proxy_srv = axum::serve(proxy_listener, proxy_app).with_graceful_shutdown(shutdown_signal());
+    let metrics_srv = axum::serve(metrics_listener, metrics_app).with_graceful_shutdown(shutdown_signal());
+
+    tokio::try_join!(proxy_srv, metrics_srv).map_err(|err| err.to_string())?;
+    info!("seriesgate shut down cleanly");
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sigterm) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sigterm.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }
