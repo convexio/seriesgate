@@ -29,18 +29,25 @@ jobs:
   helm:
     name: Helm Chart Check
     runs-on: ubuntu-24.04
+    env:
+      HELM_PLUGINS: /tmp/helm-plugins
     steps:
       - uses: actions/checkout@v4
       - uses: azure/setup-helm@v4
         with:
-          version: v3.17.3
+          version: v4.3.1
       - name: Install helm-unittest and kubeconform
         run: |
           set -eu
-          helm plugin install https://github.com/helm-unittest/helm-unittest.git --version v1.2.1
-          mkdir -p "$HOME/.local/bin"
-          curl -fsSL https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz \
-            | tar -xz -C "$HOME/.local/bin" kubeconform
+          mkdir -p "$HELM_PLUGINS/helm-unittest" "$HOME/.local/bin"
+          curl -fsSL -o /tmp/unittest.tgz \
+            https://github.com/helm-unittest/helm-unittest/releases/download/v1.2.1/helm-unittest-linux-amd64-1.2.1.tgz
+          echo '48e86ecc1467b009630e5954375e5d8494139f73b466df5fe8c04fa45b634939  /tmp/unittest.tgz' | sha256sum -c -
+          tar -xzf /tmp/unittest.tgz -C "$HELM_PLUGINS/helm-unittest"
+          curl -fsSL -o /tmp/kubeconform.tgz \
+            https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz
+          echo '9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883  /tmp/kubeconform.tgz' | sha256sum -c -
+          tar -xzf /tmp/kubeconform.tgz -C "$HOME/.local/bin" kubeconform
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Run chart-check
         run: scripts/chart-check --strict
