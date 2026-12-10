@@ -2,7 +2,10 @@
 
 [advisories]
 version = 2
-ignore = []
+ignore = [
+  { id = "RUSTSEC-2025-0141", reason = "bincode 2.0 (unmaintained, no vulnerability reported): build-time parser generator dependency of promql-parser (lrpar/lrlex)" },
+  { id = "RUSTSEC-2026-0543", reason = "chrono (unmaintained, no vulnerability reported): transitive dependency of promql-parser; no upstream replacement release yet" },
+]
 
 [licenses]
 version = 2
