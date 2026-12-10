@@ -1,0 +1,66 @@
+suite: Seriesgate Deployment and Hardening
+templates:
+  - deployment.yaml
+  - configmap.yaml
+  - pdb.yaml
+  - servicemonitor.yaml
+tests:
+  - it: enforces non-root distroless security context and metrics probes by default
+    template: deployment.yaml
+    asserts:
+      - equal:
+          path: spec.replicas
+          value: 2
+      - equal:
+          path: spec.template.spec.securityContext.runAsNonRoot
+          value: true
+      - equal:
+          path: spec.template.spec.securityContext.runAsUser
+          value: 65532
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation
+          value: false
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet.path
+          value: /healthz
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet.path
+          value: /readyz
+      - exists:
+          path: spec.template.metadata.annotations["checksum/config"]
+
+  - it: supports existingConfigSecret and extraCaConfigMap without rendering a ConfigMap
+    set:
+      existingConfigSecret: custom-seriesgate-secret
+      extraCaConfigMap: custom-enterprise-ca
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: configmap.yaml
+      - equal:
+          path: spec.template.spec.volumes[0].secret.secretName
+          value: custom-seriesgate-secret
+        template: deployment.yaml
+      - equal:
+          path: spec.template.spec.volumes[1].configMap.name
+          value: custom-enterprise-ca
+        template: deployment.yaml
+
+  - it: renders PodDisruptionBudget by default and ServiceMonitor when enabled
+    set:
+      serviceMonitor:
+        enabled: true
+    asserts:
+      - isKind:
+          of: PodDisruptionBudget
+        template: pdb.yaml
+      - isKind:
+          of: ServiceMonitor
+        template: servicemonitor.yaml
+      - equal:
+          path: spec.endpoints[0].port
+          value: metrics
+        template: servicemonitor.yaml

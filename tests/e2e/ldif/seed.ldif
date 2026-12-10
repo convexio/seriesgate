@@ -1,0 +1,41 @@
+dn: ou=users,dc=example,dc=org
+objectClass: organizationalUnit
+ou: users
+
+dn: ou=groups,dc=example,dc=org
+objectClass: organizationalUnit
+ou: groups
+
+dn: uid=alice,ou=users,dc=example,dc=org
+objectClass: inetOrgPerson
+cn: Alice Example
+sn: Example
+uid: alice
+
+dn: uid=bob,ou=users,dc=example,dc=org
+objectClass: inetOrgPerson
+cn: Bob Example
+sn: Example
+uid: bob
+
+dn: uid=carol,ou=users,dc=example,dc=org
+objectClass: inetOrgPerson
+cn: Carol Example
+sn: Example
+uid: carol
+
+dn: cn=billing,ou=groups,dc=example,dc=org
+objectClass: groupOfNames
+cn: billing
+member: uid=alice,ou=users,dc=example,dc=org
+member: uid=bob,ou=users,dc=example,dc=org
+
+dn: cn=payments-dev,ou=groups,dc=example,dc=org
+objectClass: groupOfNames
+cn: payments-dev
+member: uid=bob,ou=users,dc=example,dc=org
+
+dn: cn=platform-admins,ou=groups,dc=example,dc=org
+objectClass: groupOfNames
+cn: platform-admins
+member: uid=carol,ou=users,dc=example,dc=org

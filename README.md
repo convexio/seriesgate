@@ -23,10 +23,47 @@ flowchart LR
 
 ## Status
 
-**Pre-implementation (Phase 0 — Architecture & Planning).** The initial repository scaffolding, architecture specification, and phased implementation plan are in place:
+**Phase 1 (`v0.1.0`) Standalone MVP implemented:**
+
+- `seriesgate-core` — TOML configuration schema, `PromDuration`, exact DNF LBAC algebra, and route classifier
+- `seriesgate-promql` — PromQL AST effective time-range analyzer, DNF selector rewriter, and `match[]` enforcer
+- `seriesgate-identity` — OIDC/JWKS, `X-Grafana-Id`, transport-authenticated `X-Grafana-User`, non-escalating `FromAlert`, and LDAPS resolver (NetIQ eDirectory, Active Directory, OpenLDAP)
+- `seriesgate-backfeed` — Snappy/zstd Grafana Remote Write bridge to Thanos Receive with bit-exact `StaleNaN` preservation and HA deduplication
+- `seriesgate` — Default-deny Axum HTTP proxy, self-metrics (`/metrics`, `/healthz`, `/readyz`), SIGHUP hot-reload, `check-config`, and `explain` CLI
+- Packaging — Non-root distroless `Dockerfile`, Helm chart (`charts/seriesgate/`), and Docker Compose E2E harness (`tests/e2e/`)
+
+See:
 
 - [Architecture Specification](docs/architecture.md)
 - [Implementation Roadmap & Plan](docs/roadmap.md)
+
+## Quickstart
+
+```sh
+# Validate configuration offline
+seriesgate check-config --config examples/seriesgate.toml
+
+# Dry-run LBAC policy rewriting, AST time-window analysis, and pool routing
+seriesgate explain \
+  --config examples/seriesgate.toml \
+  --group "cn=billing-ops,ou=groups,dc=example,dc=org" \
+  --query 'rate(http_requests_total[30d])' \
+  --start 1700000000 --end 1700003600 --step 60s --now 1700003600
+
+# Run the HTTP proxy and self-metrics server (SIGHUP reloads configuration atomically)
+seriesgate serve --config examples/seriesgate.toml
+```
+
+### Kubernetes (Helm) & E2E Compose
+
+```sh
+# Validate the Helm chart offline (helm lint, helm-unittest, kubeconform)
+scripts/chart-check --strict
+
+# Run the full Grafana + Thanos + OpenLDAP + Seriesgate E2E stack locally
+docker compose -f tests/e2e/compose.yaml up --build -d
+tests/e2e/verify.sh
+```
 
 ## Local Development
 

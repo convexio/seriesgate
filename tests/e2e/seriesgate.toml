@@ -1,0 +1,100 @@
+# Local Docker Compose E2E configuration for Seriesgate.
+
+listen = "0.0.0.0:9090"
+metrics_listen = "0.0.0.0:9091"
+
+[auth]
+mode = "trusted_header"
+
+[auth.trusted_header]
+user_header = "X-Grafana-User"
+require_mtls = false
+bearer_tokens = ["e2e-proxy-read-token"]
+
+[auth.alerting]
+bearer_tokens = ["e2e-alerting-token"]
+folder_header = "X-Rule-Folder"
+allow_unscoped = false
+
+[ldap]
+url = "ldap://openldap:389"
+bind_dn = "cn=admin,dc=example,dc=org"
+bind_password = "e2e-ldap-admin-password"
+schema = "openldap"
+user_base_dn = "ou=users,dc=example,dc=org"
+user_filter = "(uid={username})"
+group_base_dn = "ou=groups,dc=example,dc=org"
+group_filter = "(member={user_dn})"
+cache_ttl = "1m"
+negative_cache_ttl = "15s"
+fail_closed = true
+
+[pools.operational]
+url = "http://thanos-qfe-ops:9090"
+timeout = "15s"
+max_source_resolution = "0s"
+partial_response = false
+enforce_dedup = true
+
+[pools.analytical]
+url = "http://thanos-qfe-analytical:9090"
+timeout = "60s"
+max_source_resolution = "auto"
+partial_response = true
+engine = "thanos"
+enforce_dedup = true
+
+[[routes]]
+name = "alerting"
+when = { caller = "alerting" }
+pool = "operational"
+
+[[routes]]
+name = "recent-operational"
+when = { max_age = "24h", max_span = "24h" }
+pool = "operational"
+
+[[routes]]
+name = "longterm-analytical"
+when = {}
+pool = "analytical"
+
+[global_deny]
+__name__ = "!~internal_.*"
+
+[[policies]]
+name = "billing-team"
+groups = ["cn=billing,ou=groups,dc=example,dc=org"]
+folders = ["Billing"]
+allow = [{ env = "prod", app = "billing" }]
+
+[[policies]]
+name = "payments-dev"
+groups = ["cn=payments-dev,ou=groups,dc=example,dc=org"]
+allow = [{ env = "dev", app = "payments" }]
+
+[[policies]]
+name = "platform-admin"
+groups = ["cn=platform-admins,ou=groups,dc=example,dc=org"]
+allow = [{}]
+admin_endpoints = true
+
+[backfeed]
+enabled = true
+endpoints = ["/api/v1/write", "/api/v1/push"]
+bearer_tokens = ["e2e-backfeed-write-token"]
+allowed_metrics = ["GRAFANA_ALERTS", "ALERTS", "ALERTS_FOR_STATE", "rec:.*"]
+replica_label = "rule_replica"
+dedup_mode = "replica_stamp"
+tenant_header = "X-Scope-OrgID"
+default_tenant = "e2e-default"
+
+[[backfeed.routes]]
+match = { env = "prod" }
+receive_url = "http://thanos-receive:19291/api/v1/receive"
+tenant = "e2e-prod"
+
+[[backfeed.routes]]
+match = {}
+receive_url = "http://thanos-receive:19291/api/v1/receive"
+tenant = "e2e-default"

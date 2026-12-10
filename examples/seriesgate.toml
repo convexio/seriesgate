@@ -1,0 +1,130 @@
+# Reference Seriesgate configuration.
+# Validate offline with: seriesgate check-config --config examples/seriesgate.toml
+
+listen = "0.0.0.0:9090"
+metrics_listen = "0.0.0.0:9091"
+
+[auth]
+mode = "oidc_or_trusted_header"
+
+[auth.oidc]
+jwks_url = "https://idp.example.internal/.well-known/jwks.json"
+issuer = "https://idp.example.internal"
+audience = "grafana"
+username_claim = "preferred_username"
+groups_claim = "groups"
+ca_file = "/etc/seriesgate/ca/enterprise-ca.pem"
+
+[auth.trusted_header]
+user_header = "X-Grafana-User"
+require_mtls = false
+bearer_tokens = ["replace-with-read-proxy-secret"]
+
+[auth.alerting]
+bearer_tokens = ["replace-with-alerting-secret"]
+folder_header = "X-Rule-Folder"
+allow_unscoped = false
+
+[ldap]
+url = "ldaps://directory.example.internal:636"
+ca_file = "/etc/seriesgate/ca/enterprise-ca.pem"
+bind_dn = "cn=svc-seriesgate,ou=services,dc=example,dc=org"
+bind_password = "replace-with-bind-password"
+schema = "edirectory"
+user_base_dn = "ou=users,dc=example,dc=org"
+user_filter = "(cn={username})"
+group_attr = "groupMembership"
+cache_ttl = "2m"
+negative_cache_ttl = "30s"
+fail_closed = true
+
+[pools.operational]
+url = "http://thanos-qfe-operational.monitoring.svc:9090"
+timeout = "15s"
+max_source_resolution = "0s"
+partial_response = false
+enforce_dedup = true
+
+[pools.alerting]
+url = "http://thanos-qfe-alerting.monitoring.svc:9090"
+timeout = "10s"
+max_source_resolution = "0s"
+partial_response = false
+enforce_dedup = true
+
+[pools.analytical]
+url = "http://thanos-qfe-analytical.monitoring.svc:9090"
+timeout = "2m"
+max_source_resolution = "auto"
+partial_response = true
+engine = "thanos"
+enforce_dedup = true
+
+[[routes]]
+name = "grafana-alerting"
+when = { caller = "alerting" }
+pool = "alerting"
+
+[[routes]]
+name = "recent-operational"
+when = { max_age = "24h", max_span = "24h" }
+pool = "operational"
+
+[[routes]]
+name = "longterm-analytical"
+when = {}
+pool = "analytical"
+
+[global_deny]
+__name__ = "!~internal_.*"
+
+[[policies]]
+name = "billing-team"
+groups = ["cn=billing-ops,ou=groups,dc=example,dc=org"]
+folders = ["Billing"]
+allow = [{ env = "prod", app = "billing" }]
+
+[[policies]]
+name = "payments-dev"
+groups = ["cn=payments-dev,ou=groups,dc=example,dc=org"]
+folders = ["Payments"]
+allow = [{ env = "dev", app = "payments" }]
+
+[[policies]]
+name = "platform-admin"
+groups = ["cn=platform-admins,ou=groups,dc=example,dc=org"]
+allow = [{}]
+admin_endpoints = true
+
+[guardrails]
+max_query_points = 11000
+default_metadata_lookback = "24h"
+max_metadata_lookback = "30d"
+reject_unbounded_metric_regex = true
+max_dnf_match_fanout = 64
+allow_or_rewrite = false
+max_or_clauses = 8
+
+[backfeed]
+enabled = true
+endpoints = ["/api/v1/write", "/api/v1/push"]
+bearer_tokens = ["replace-with-backfeed-write-secret"]
+allowed_metrics = ["GRAFANA_ALERTS", "ALERTS", "ALERTS_FOR_STATE", "rec:.*"]
+max_body_bytes = 16777216
+max_labels_per_series = 64
+max_label_value_len = 1024
+replica_label = "rule_replica"
+dedup_mode = "replica_stamp"
+coalesce_window = "15s"
+tenant_header = "X-Scope-OrgID"
+default_tenant = "grafana-alerts"
+
+[[backfeed.routes]]
+match = { env = "prod" }
+receive_url = "http://thanos-receive-prod.monitoring.svc:19291/api/v1/receive"
+tenant = "prod-alerts"
+
+[[backfeed.routes]]
+match = {}
+receive_url = "http://thanos-receive-default.monitoring.svc:19291/api/v1/receive"
+tenant = "grafana-alerts"

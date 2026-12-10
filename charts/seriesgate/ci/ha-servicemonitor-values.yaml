@@ -1,0 +1,17 @@
+replicaCount: 3
+existingConfigSecret: seriesgate-config-secret
+extraCaConfigMap: enterprise-ca-bundle
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 2
+autoscaling:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 12
+  targetCPUUtilizationPercentage: 70
+serviceMonitor:
+  enabled: true
+  interval: 15s
+  scrapeTimeout: 5s
+  additionalLabels:
+    release: prometheus

@@ -1,0 +1,93 @@
+services:
+  openldap:
+    image: docker.io/osixia/openldap:1.5.0
+    environment:
+      LDAP_ORGANISATION: "Example Org"
+      LDAP_DOMAIN: "example.org"
+      LDAP_ADMIN_PASSWORD: "e2e-ldap-admin-password"
+      LDAP_TLS: "false"
+    volumes:
+      - ./ldif/seed.ldif:/container/service/slapd/assets/config/bootstrap/ldif/custom/50-seed.ldif:ro
+    command: ["--copy-service"]
+
+  thanos-receive:
+    image: quay.io/thanos/thanos:v0.39.2
+    command:
+      - receive
+      - --tsdb.path=/var/thanos/receive
+      - --grpc-address=0.0.0.0:10901
+      - --http-address=0.0.0.0:10902
+      - --remote-write.address=0.0.0.0:19291
+      - --receive.local-endpoint=thanos-receive:10901
+      - --label=receive_replica="0"
+
+  thanos-query-ops:
+    image: quay.io/thanos/thanos:v0.39.2
+    depends_on:
+      - thanos-receive
+    command:
+      - query
+      - --http-address=0.0.0.0:9090
+      - --grpc-address=0.0.0.0:10901
+      - --query.replica-label=receive_replica
+      - --query.replica-label=rule_replica
+      - --endpoint=thanos-receive:10901
+
+  thanos-qfe-ops:
+    image: quay.io/thanos/thanos:v0.39.2
+    depends_on:
+      - thanos-query-ops
+    command:
+      - query-frontend
+      - --http-address=0.0.0.0:9090
+      - --query-frontend.downstream-url=http://thanos-query-ops:9090
+
+  thanos-query-analytical:
+    image: quay.io/thanos/thanos:v0.39.2
+    depends_on:
+      - thanos-receive
+    command:
+      - query
+      - --http-address=0.0.0.0:9090
+      - --grpc-address=0.0.0.0:10901
+      - --query.replica-label=receive_replica
+      - --query.replica-label=rule_replica
+      - --endpoint=thanos-receive:10901
+
+  thanos-qfe-analytical:
+    image: quay.io/thanos/thanos:v0.39.2
+    depends_on:
+      - thanos-query-analytical
+    command:
+      - query-frontend
+      - --http-address=0.0.0.0:9090
+      - --query-frontend.downstream-url=http://thanos-query-analytical:9090
+
+  seriesgate:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    depends_on:
+      - openldap
+      - thanos-qfe-ops
+      - thanos-qfe-analytical
+      - thanos-receive
+    ports:
+      - "19090:9090"
+      - "19091:9091"
+    volumes:
+      - ./seriesgate.toml:/etc/seriesgate/config.toml:ro
+
+  grafana:
+    image: docker.io/grafana/grafana:11.6.0
+    depends_on:
+      - seriesgate
+    ports:
+      - "13000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: "admin"
+      GF_SECURITY_ADMIN_PASSWORD: "e2e-grafana-password"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_UNIFIED_ALERTING_ENABLED: "true"
+    volumes:
+      - ./grafana/datasources.yaml:/etc/grafana/provisioning/datasources/seriesgate.yaml:ro

@@ -1,0 +1,94 @@
+replicaCount: 2
+
+image:
+  repository: ghcr.io/convexio/seriesgate
+  pullPolicy: IfNotPresent
+  tag: ""
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  automountServiceAccountToken: false
+  annotations: {}
+  name: ""
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+service:
+  type: ClusterIP
+  proxyPort: 9090
+  metricsPort: 9091
+  annotations: {}
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+env:
+  - name: RUST_LOG
+    value: info
+
+# Inline TOML configuration rendered into a ConfigMap (ignored when existingConfigSecret is set).
+config: |
+  listen = "0.0.0.0:9090"
+  metrics_listen = "0.0.0.0:9091"
+
+  [auth]
+  mode = "trusted_header"
+
+  [pools.operational]
+  url = "http://thanos-query-frontend:9090"
+
+  [[routes]]
+  name = "default"
+  when = {}
+  pool = "operational"
+
+# Mount an existing Secret containing `config.toml` instead of rendering a ConfigMap.
+existingConfigSecret: ""
+
+# Optional Secret or ConfigMap containing custom enterprise CA PEM bundle(s), mounted at /etc/seriesgate/ca.
+extraCaSecret: ""
+extraCaConfigMap: ""
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 75
+
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  additionalLabels: {}
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
