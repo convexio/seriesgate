@@ -1,5 +1,9 @@
 replicaCount: 2
 
+# Execution mode passed via `--mode`: "proxy" (HTTP/HTTPS proxy + optional co-hosted StoreAPI filter)
+# or "store-filter" (dedicated Thanos StoreAPI gRPC LBAC filter + self-metrics).
+mode: "proxy"
+
 image:
   repository: ghcr.io/convexio/seriesgate
   pullPolicy: IfNotPresent
@@ -73,6 +77,36 @@ existingConfigSecret: ""
 extraCaSecret: ""
 extraCaConfigMap: ""
 
+# Inbound TLS / mTLS for the HTTP proxy listener.
+# Compatible with cert-manager `kubernetes.io/tls` Secrets (tls.crt, tls.key, optional ca.crt).
+tls:
+  # Existing Secret mounted read-only at /etc/seriesgate/tls.
+  existingSecret: ""
+  # Optional separate Secret containing client CA PEM bundle(s), mounted read-only at /etc/seriesgate/client-ca.
+  clientCaSecret: ""
+
+# Optional Thanos StoreAPI gRPC LBAC filter (`[store_filter]`).
+storeFilter:
+  enabled: false
+  port: 10901
+  tls:
+    # Existing Secret for inbound StoreAPI TLS/mTLS, mounted read-only at /etc/seriesgate/store-tls.
+    existingSecret: ""
+  upstreamTls:
+    # Existing Secret for outbound StoreAPI upstream TLS/mTLS, mounted read-only at /etc/seriesgate/store-upstream-tls.
+    existingSecret: ""
+
+# Optional open HTTP remote-config pull & heartbeat (`[remote]`).
+remoteConfig:
+  enabled: false
+  # Existing Secret containing the remote-config bearer token.
+  # Mounted read-only at /etc/seriesgate/remote and exposed via SERIESGATE_REMOTE_TOKEN.
+  existingTokenSecret: ""
+  tokenSecretKey: "token"
+  # Writable emptyDir mount so readOnlyRootFilesystem: true works seamlessly with atomic disk caching.
+  cacheDir: "/var/cache/seriesgate"
+  cacheSizeLimit: "32Mi"
+
 podDisruptionBudget:
   enabled: true
   minAvailable: 1
@@ -88,6 +122,20 @@ serviceMonitor:
   interval: 30s
   scrapeTimeout: 10s
   additionalLabels: {}
+
+prometheusRule:
+  enabled: false
+  namespace: ""
+  additionalLabels: {}
+
+networkPolicy:
+  enabled: false
+  # Optional custom Kubernetes NetworkPolicy ingress rules.
+  # When empty, defaults to allowing TCP only to configured proxy, metrics, and (if enabled) store-grpc ports.
+  ingress: []
+  # Optional explicit Kubernetes NetworkPolicy egress rules (e.g. Thanos pools, LDAPS, OIDC JWKS, remote config, DNS).
+  # When empty, allows DNS (UDP/TCP 53) only (default-deny all other egress).
+  egress: []
 
 nodeSelector: {}
 tolerations: []

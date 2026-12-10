@@ -1,0 +1,62 @@
+{{- if .Values.prometheusRule.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "seriesgate.fullname" . }}
+  {{- if .Values.prometheusRule.namespace }}
+  namespace: {{ .Values.prometheusRule.namespace }}
+  {{- end }}
+  labels:
+    {{- include "seriesgate.labels" . | nindent 4 }}
+    {{- with .Values.prometheusRule.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: seriesgate.rules
+      rules:
+        - alert: SeriesgateLdapLookupErrors
+          expr: sum(rate(seriesgate_ldap_lookups_total{result="error"}[5m])) > 0
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Seriesgate LDAP directory lookup errors detected"
+            description: "Seriesgate is experiencing LDAP lookup failures over the last 5 minutes. Affected users may be denied access under fail-closed RBAC."
+
+        - alert: SeriesgateHighRbacDenyRate
+          expr: sum(rate(seriesgate_rbac_decisions_total{outcome=~"deny|ambiguous"}[5m])) / clamp_min(sum(rate(seriesgate_rbac_decisions_total[5m])), 1) > 0.25
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "High Seriesgate RBAC deny or ambiguous decision rate"
+            description: "More than 25% of Seriesgate RBAC authorization decisions are denied or ambiguous over the last 10 minutes."
+
+        - alert: SeriesgateConfigReloadFailed
+          expr: increase(seriesgate_config_reloads_total{result="error"}[15m]) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Seriesgate configuration reload failed"
+            description: "Seriesgate failed to reload its configuration within the last 15 minutes and kept running with the last known good configuration."
+
+        - alert: SeriesgateTlsReloadFailed
+          expr: increase(seriesgate_tls_reloads_total{result="error"}[15m]) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Seriesgate TLS certificate/CA reload failed"
+            description: "Seriesgate failed to reload TLS certificates, private key, or client CA bundle within the last 15 minutes."
+
+        - alert: SeriesgateUpstreamErrors
+          expr: sum by (pool) (rate(seriesgate_upstream_errors_total[5m])) > 0.1
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Seriesgate upstream pool errors detected"
+            description: "Seriesgate upstream pool {{ "{{ $labels.pool }}" }} is returning more than 0.1 transport or protocol errors per second."
+{{- end }}

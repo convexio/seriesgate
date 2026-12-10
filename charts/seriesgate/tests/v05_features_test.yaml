@@ -1,0 +1,228 @@
+suite: Seriesgate v0.5.0 TLS, StoreAPI, RemoteConfig, NetworkPolicy, and PrometheusRule
+templates:
+  - configmap.yaml
+  - deployment.yaml
+  - service.yaml
+  - networkpolicy.yaml
+  - prometheusrule.yaml
+tests:
+  - it: passes --mode proxy by default and mounts TLS and client-CA secrets read-only
+    template: deployment.yaml
+    set:
+      tls:
+        existingSecret: seriesgate-server-tls
+        clientCaSecret: seriesgate-client-ca
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value:
+            - serve
+            - --config
+            - /etc/seriesgate/config.toml
+            - --mode
+            - proxy
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: tls
+            mountPath: /etc/seriesgate/tls
+            readOnly: true
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: client-ca
+            mountPath: /etc/seriesgate/client-ca
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: tls
+            secret:
+              secretName: seriesgate-server-tls
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: client-ca
+            secret:
+              secretName: seriesgate-client-ca
+
+  - it: configures storeFilter mode, gRPC ports on Deployment and Service, and store TLS mounts
+    set:
+      mode: store-filter
+      storeFilter:
+        enabled: true
+        port: 10901
+        tls:
+          existingSecret: store-server-tls
+        upstreamTls:
+          existingSecret: store-upstream-tls
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value:
+            - serve
+            - --config
+            - /etc/seriesgate/config.toml
+            - --mode
+            - store-filter
+        template: deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].ports
+          content:
+            name: store-grpc
+            containerPort: 10901
+            protocol: TCP
+        template: deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: store-tls
+            mountPath: /etc/seriesgate/store-tls
+            readOnly: true
+        template: deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: store-upstream-tls
+            mountPath: /etc/seriesgate/store-upstream-tls
+            readOnly: true
+        template: deployment.yaml
+      - contains:
+          path: spec.ports
+          content:
+            port: 10901
+            targetPort: store-grpc
+            protocol: TCP
+            name: store-grpc
+        template: service.yaml
+
+  - it: mounts writable emptyDir cache and token secret for remoteConfig while preserving readOnlyRootFilesystem
+    template: deployment.yaml
+    set:
+      remoteConfig:
+        enabled: true
+        existingTokenSecret: seriesgate-remote-token
+        tokenSecretKey: api-token
+        cacheDir: /var/cache/seriesgate
+        cacheSizeLimit: 32Mi
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: remote-cache
+            mountPath: /var/cache/seriesgate
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: remote-cache
+            emptyDir:
+              sizeLimit: 32Mi
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: remote-token
+            mountPath: /etc/seriesgate/remote
+            readOnly: true
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SERIESGATE_REMOTE_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: seriesgate-remote-token
+                key: api-token
+
+  - it: renders NetworkPolicy disabled by default and with configured ports when enabled
+    set:
+      storeFilter:
+        enabled: true
+      networkPolicy:
+        enabled: true
+    asserts:
+      - isKind:
+          of: NetworkPolicy
+        template: networkpolicy.yaml
+      - equal:
+          path: spec.policyTypes
+          value:
+            - Ingress
+            - Egress
+        template: networkpolicy.yaml
+      - contains:
+          path: spec.ingress[0].ports
+          content:
+            protocol: TCP
+            port: http
+        template: networkpolicy.yaml
+      - contains:
+          path: spec.ingress[0].ports
+          content:
+            protocol: TCP
+            port: metrics
+        template: networkpolicy.yaml
+      - contains:
+          path: spec.ingress[0].ports
+          content:
+            protocol: TCP
+            port: store-grpc
+        template: networkpolicy.yaml
+
+  - it: does not render NetworkPolicy or PrometheusRule when disabled
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: networkpolicy.yaml
+      - hasDocuments:
+          count: 0
+        template: prometheusrule.yaml
+
+  - it: renders PrometheusRule with exact OpenMetrics alert expressions and optional namespace
+    set:
+      prometheusRule:
+        enabled: true
+        namespace: observability
+        additionalLabels:
+          release: kube-prometheus-stack
+    asserts:
+      - isKind:
+          of: PrometheusRule
+        template: prometheusrule.yaml
+      - equal:
+          path: metadata.namespace
+          value: observability
+        template: prometheusrule.yaml
+      - equal:
+          path: metadata.labels.release
+          value: kube-prometheus-stack
+        template: prometheusrule.yaml
+      - lengthEqual:
+          path: spec.groups[0].rules
+          count: 5
+        template: prometheusrule.yaml
+      - equal:
+          path: spec.groups[0].rules[0].alert
+          value: SeriesgateLdapLookupErrors
+        template: prometheusrule.yaml
+      - equal:
+          path: spec.groups[0].rules[0].expr
+          value: 'sum(rate(seriesgate_ldap_lookups_total{result="error"}[5m])) > 0'
+        template: prometheusrule.yaml
+      - equal:
+          path: spec.groups[0].rules[1].alert
+          value: SeriesgateHighRbacDenyRate
+        template: prometheusrule.yaml
+      - equal:
+          path: spec.groups[0].rules[2].alert
+          value: SeriesgateConfigReloadFailed
+        template: prometheusrule.yaml
+      - equal:
+          path: spec.groups[0].rules[3].alert
+          value: SeriesgateTlsReloadFailed
+        template: prometheusrule.yaml
+      - equal:
+          path: spec.groups[0].rules[4].alert
+          value: SeriesgateUpstreamErrors
+        template: prometheusrule.yaml
