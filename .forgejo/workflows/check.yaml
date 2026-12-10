@@ -14,6 +14,7 @@ concurrency:
 
 env:
   CI_CACHE_URL: http://ci-cache.forgejo-ci.svc.cluster.local:8080/seriesgate
+  DISTROLESS_BASE: gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f
 
 jobs:
   plan:
@@ -155,3 +156,81 @@ jobs:
           ci_cache_url: ${{ env.CI_CACHE_URL }}
           label: All seriesgate checks passed
           skip_check: ${{ needs.plan.outputs.skip_check }}
+
+  publish:
+    name: Build & Publish Distroless OCI Image
+    needs: [check]
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ci-kata-large
+    container:
+      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/rust-ci:main-1092@sha256:4635cecf78fc8b1067e4eedbe8072a22a05bbdbeb12c06e3c61e1e6efb1f57e2
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_HOME: /tmp/cargo
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      RUSTC_WRAPPER: /opt/rust-ci/bin/sccache
+      SCCACHE_WEBDAV_ENDPOINT: http://ci-cache.forgejo-ci.svc.cluster.local:8080/seriesgate/sccache
+      SCCACHE_WEBDAV_DISABLE_CREATE_DIR: "true"
+    steps:
+      - name: Checkout repository
+        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/git-checkout@main
+        with:
+          token: ${{ github.token }}
+
+      - name: Build release binary and publish non-root distroless image
+        env:
+          REGISTRY_HOST: ${{ secrets.REGISTRY_HOST }}
+          REGISTRY_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
+          REGISTRY_USERNAME: ${{ secrets.PACKAGE_USER }}
+        run: |
+          set -eu
+          if [ -z "$REGISTRY_HOST" ]; then
+            echo "REGISTRY_HOST secret is not set; skipping OCI image publish"
+            exit 0
+          fi
+
+          mkdir -p "$CARGO_HOME" .release/usr/local/bin
+          lock_key="$(sha256sum Cargo.lock | cut -c1-16)"
+          cargo_cache_url="${CI_CACHE_URL}/cargo-home/${lock_key}.tar.zst"
+          curl -fsS --max-time 15 "$cargo_cache_url" | tar --zstd -xf - -C "$CARGO_HOME" 2>/dev/null || true
+
+          sccache --zero-stats || true
+          cargo build --locked --release -p seriesgate --bin seriesgate
+          sccache --show-stats || true
+
+          cp target/release/seriesgate .release/usr/local/bin/seriesgate
+          chmod 0755 .release/usr/local/bin/seriesgate
+
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=a+rX,go-w \
+            --format=posix --pax-option=delete=atime,delete=ctime \
+            -C .release -cf .release/layer.tar usr
+
+          auth_dir="$(mktemp -d)"
+          trap 'rm -rf "$auth_dir"' EXIT
+          export DOCKER_CONFIG="$auth_dir"
+          printf '%s' "$REGISTRY_TOKEN" | crane auth login --username "$REGISTRY_USERNAME" --password-stdin "$REGISTRY_HOST" >/dev/null
+
+          repository="$REGISTRY_HOST/convexio/seriesgate"
+          release_tag="main-$((1000 + GITHUB_RUN_NUMBER))"
+
+          crane mutate --platform linux/amd64 \
+            --append .release/layer.tar \
+            --tag "$repository:sha-$GITHUB_SHA" \
+            --user 65532:65532 \
+            --exposed-ports 9090/tcp \
+            --exposed-ports 9091/tcp \
+            --entrypoint /usr/local/bin/seriesgate \
+            --cmd=serve,--config,/etc/seriesgate/config.toml \
+            --label "org.opencontainers.image.title=Seriesgate" \
+            --label "org.opencontainers.image.licenses=Apache-2.0" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            "$DISTROLESS_BASE" >/dev/null
+
+          crane config "$repository:sha-$GITHUB_SHA" | grep -q '"User":"65532:65532"'
+          crane tag "$repository:sha-$GITHUB_SHA" "$release_tag"
+          crane tag "$repository:sha-$GITHUB_SHA" "latest"
+
+          printf 'Published %s:%s (%s)\n' "$repository" "$release_tag" \
+            "$(crane digest --platform linux/amd64 "$repository:$release_tag")"
