@@ -10,7 +10,7 @@ use seriesgate_core::{BackfeedConfig, BackfeedDedupMode, CompiledMatcher, LabelM
 use sha2::{Digest, Sha256};
 
 use crate::BackfeedError;
-use crate::proto::{Label, WriteRequest, is_stale_nan};
+use crate::proto::{Label, Sample, TimeSeries, WriteRequest, is_stale_nan, stale_nan};
 
 /// Target Thanos Receive endpoint and tenant header value for a partitioned batch.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -40,6 +40,7 @@ pub struct BackfeedProcessor {
     allowed_metrics: Vec<Regex>,
     routes: Vec<CompiledBackfeedRoute>,
     coalesce_cache: Option<Cache<(u64, i64, bool), ()>>,
+    alerts_for_state_cache: Option<Cache<u64, f64>>,
 }
 
 impl BackfeedProcessor {
@@ -69,7 +70,14 @@ impl BackfeedProcessor {
             BackfeedDedupMode::ReplicaStamp => None,
         };
 
-        Ok(Self { cfg, allowed_metrics, routes, coalesce_cache })
+        let alerts_for_state_cache = if cfg.synthesize_alerts_for_state {
+            let ttl_ms = cfg.effective_alerts_for_state_ttl().as_millis().max(1_000);
+            Some(Cache::builder().max_capacity(200_000).time_to_live(Duration::from_millis(ttl_ms)).build())
+        } else {
+            None
+        };
+
+        Ok(Self { cfg, allowed_metrics, routes, coalesce_cache, alerts_for_state_cache })
     }
 
     /// Validate, sanitize, deduplicate, and partition `req` into per-tenant Thanos Receive batches.
@@ -156,13 +164,23 @@ impl BackfeedProcessor {
                 continue;
             }
 
-            // 5. Canonical sorted labels (required by Prometheus/Thanos Receive).
+            // 5. Optional synthetic `ALERTS_FOR_STATE` derivation for `GRAFANA_ALERTS` / `ALERTS`.
+            let synthetic_for_state = self.synthesize_alerts_for_state_series(&label_map, &ts.samples);
+
+            // 6. Canonical sorted labels (required by Prometheus/Thanos Receive).
             ts.labels = label_map.into_iter().map(|(name, value)| Label { name, value }).collect();
 
             series_accepted += 1;
             samples_accepted += ts.samples.len() as u64;
 
-            batches.entry(target).or_default().timeseries.push(ts);
+            let batch = batches.entry(target).or_default();
+            batch.timeseries.push(ts);
+
+            if let Some(synth_ts) = synthetic_for_state {
+                series_accepted += 1;
+                samples_accepted += synth_ts.samples.len() as u64;
+                batch.timeseries.push(synth_ts);
+            }
         }
 
         // Propagate permitted MetricMetadata to all targeted batches (or first configured route if metadata-only).
@@ -193,6 +211,61 @@ impl BackfeedProcessor {
         }
         Err(BackfeedError::UnroutableSeries(labels.get("__name__").cloned().unwrap_or_default()))
     }
+
+    fn synthesize_alerts_for_state_series(&self, label_map: &BTreeMap<String, String>, samples: &[Sample]) -> Option<TimeSeries> {
+        let state_cache = self.alerts_for_state_cache.as_ref()?;
+        let metric_name = label_map.get("__name__").map(String::as_str)?;
+        if !matches!(metric_name, "GRAFANA_ALERTS" | "ALERTS") || samples.is_empty() {
+            return None;
+        }
+
+        let alert_state = label_map.get("alertstate").or_else(|| label_map.get("grafana_alertstate")).map(String::as_str);
+        let is_normal_state = alert_state.is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "normal" | "ok" | "resolved"));
+
+        let alert_fp = normalized_alert_fingerprint(label_map);
+        let mut synth_samples = Vec::with_capacity(samples.len());
+        for sample in samples {
+            if is_stale_nan(sample.value) {
+                state_cache.invalidate(&alert_fp);
+                synth_samples.push(Sample { value: stale_nan(), timestamp: sample.timestamp });
+            } else if !is_normal_state {
+                let ts_sec = (sample.timestamp / 1000) as f64;
+                let first_seen = state_cache.get_with(alert_fp, || ts_sec);
+                synth_samples.push(Sample { value: first_seen, timestamp: sample.timestamp });
+            }
+        }
+
+        if synth_samples.is_empty() {
+            return None;
+        }
+
+        let mut synth_labels = label_map.clone();
+        synth_labels.remove("alertstate");
+        synth_labels.remove("grafana_alertstate");
+        synth_labels.insert("__name__".to_owned(), "ALERTS_FOR_STATE".to_owned());
+
+        Some(TimeSeries {
+            labels: synth_labels.into_iter().map(|(name, value)| Label { name, value }).collect(),
+            samples: synth_samples,
+            exemplars: Vec::new(),
+            histograms: Vec::new(),
+        })
+    }
+}
+
+fn normalized_alert_fingerprint(labels: &BTreeMap<String, String>) -> u64 {
+    let mut hasher = Sha256::new();
+    for (k, v) in labels {
+        if matches!(k.as_str(), "__name__" | "alertstate" | "grafana_alertstate") {
+            continue;
+        }
+        hasher.update(k.as_bytes());
+        hasher.update(b"\x1f");
+        hasher.update(v.as_bytes());
+        hasher.update(b"\x1e");
+    }
+    let digest = hasher.finalize();
+    u64::from_le_bytes(digest[..8].try_into().expect("sha256 has >= 8 bytes"))
 }
 
 fn series_fingerprint(labels: &BTreeMap<String, String>) -> u64 {

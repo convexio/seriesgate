@@ -328,4 +328,86 @@ mod tests {
         assert_eq!(r3.samples_accepted, 1);
         assert!(is_stale_nan(r3.batches.values().next().unwrap().timeseries[0].samples[0].value));
     }
+
+    #[test]
+    fn synthesizes_alerts_for_state_monotonic_hold_stale_reset_and_refire() {
+        let mut cfg = test_config(BackfeedDedupMode::ReplicaStamp);
+        cfg.synthesize_alerts_for_state = true;
+        cfg.alerts_for_state_ttl = Some(PromDuration::from_secs(3_600));
+        let proc = BackfeedProcessor::new(cfg).unwrap();
+
+        let make_alert = |metric: &str, state: &str, value: f64, ts_ms: i64| WriteRequest {
+            timeseries: vec![TimeSeries {
+                labels: vec![
+                    Label { name: "__name__".to_owned(), value: metric.to_owned() },
+                    Label { name: "alertname".to_owned(), value: "HighErrorRate".to_owned() },
+                    Label { name: "alertstate".to_owned(), value: state.to_owned() },
+                    Label { name: "grafana_alertstate".to_owned(), value: state.to_owned() },
+                    Label { name: "env".to_owned(), value: "prod".to_owned() },
+                ],
+                samples: vec![Sample { value, timestamp: ts_ms }],
+                exemplars: Vec::new(),
+                histograms: Vec::new(),
+            }],
+            metadata: Vec::new(),
+        };
+
+        // 1. First firing tick records ts_sec and emits ALERTS_FOR_STATE in the same tenant batch.
+        let t1_ms = 1_700_000_100_000i64;
+        let out1 = proc.process(make_alert("GRAFANA_ALERTS", "pending", 1.0, t1_ms), Some("grafana-0")).unwrap();
+        assert_eq!(out1.batches.len(), 1);
+        assert_eq!(out1.series_accepted, 2);
+        let (target1, batch1) = out1.batches.iter().next().unwrap();
+        assert_eq!(target1.tenant, "prod-alerts");
+        assert_eq!(batch1.timeseries.len(), 2);
+        let synth1 = batch1.timeseries.iter().find(|ts| ts.labels.iter().any(|l| l.name == "__name__" && l.value == "ALERTS_FOR_STATE")).unwrap();
+        assert!(!synth1.labels.iter().any(|l| l.name == "alertstate" || l.name == "grafana_alertstate"));
+        assert!(synth1.labels.iter().any(|l| l.name == "alertname" && l.value == "HighErrorRate"));
+        assert!(synth1.labels.iter().any(|l| l.name == "rule_replica" && l.value == "grafana-0"));
+        assert_eq!(synth1.samples.len(), 1);
+        assert_eq!(synth1.samples[0].timestamp, t1_ms);
+        assert_eq!(synth1.samples[0].value, 1_700_000_100.0);
+
+        // 2. Subsequent firing tick (state changed pending -> firing) preserves original first-seen ts_sec.
+        let t2_ms = 1_700_000_160_000i64;
+        let out2 = proc.process(make_alert("GRAFANA_ALERTS", "firing", 1.0, t2_ms), Some("grafana-0")).unwrap();
+        let batch2 = out2.batches.values().next().unwrap();
+        let synth2 = batch2.timeseries.iter().find(|ts| ts.labels.iter().any(|l| l.name == "__name__" && l.value == "ALERTS_FOR_STATE")).unwrap();
+        assert_eq!(synth2.samples[0].timestamp, t2_ms);
+        assert_eq!(synth2.samples[0].value, 1_700_000_100.0, "must preserve original first-seen timestamp");
+
+        // 3. StaleNaN emits StaleNaN for ALERTS_FOR_STATE and invalidates cached state.
+        let t3_ms = 1_700_000_220_000i64;
+        let out3 = proc.process(make_alert("GRAFANA_ALERTS", "firing", stale_nan(), t3_ms), Some("grafana-0")).unwrap();
+        let batch3 = out3.batches.values().next().unwrap();
+        let synth3 = batch3.timeseries.iter().find(|ts| ts.labels.iter().any(|l| l.name == "__name__" && l.value == "ALERTS_FOR_STATE")).unwrap();
+        assert_eq!(synth3.samples[0].timestamp, t3_ms);
+        assert!(is_stale_nan(synth3.samples[0].value), "StaleNaN transition must emit bit-exact StaleNaN");
+
+        // 4. Re-firing after StaleNaN records the new first-seen timestamp.
+        let t4_ms = 1_700_000_500_000i64;
+        let out4 = proc.process(make_alert("ALERTS", "firing", 1.0, t4_ms), Some("grafana-0")).unwrap();
+        let batch4 = out4.batches.values().next().unwrap();
+        let synth4 = batch4.timeseries.iter().find(|ts| ts.labels.iter().any(|l| l.name == "__name__" && l.value == "ALERTS_FOR_STATE")).unwrap();
+        assert_eq!(synth4.samples[0].timestamp, t4_ms);
+        assert_eq!(synth4.samples[0].value, 1_700_000_500.0, "re-fire after StaleNaN must record new timestamp");
+
+        // 5. Normal state and non-alert recording rules do not emit ALERTS_FOR_STATE.
+        let out_normal = proc.process(make_alert("GRAFANA_ALERTS", "Normal", 0.0, t4_ms + 60_000), Some("grafana-0")).unwrap();
+        assert_eq!(out_normal.series_accepted, 1);
+        let rec_req = WriteRequest {
+            timeseries: vec![TimeSeries {
+                labels: vec![
+                    Label { name: "__name__".to_owned(), value: "rec:error_rate".to_owned() },
+                    Label { name: "env".to_owned(), value: "prod".to_owned() },
+                ],
+                samples: vec![Sample { value: 0.01, timestamp: t4_ms }],
+                exemplars: Vec::new(),
+                histograms: Vec::new(),
+            }],
+            metadata: Vec::new(),
+        };
+        let out_rec = proc.process(rec_req, Some("grafana-0")).unwrap();
+        assert_eq!(out_rec.series_accepted, 1);
+    }
 }
