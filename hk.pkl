@@ -1,0 +1,1 @@
+amends "https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/raw/branch/main/hk/rust.pkl"

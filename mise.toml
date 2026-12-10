@@ -1,0 +1,24 @@
+[tools]
+rust = { version = "1.99.1", components = "clippy,rustfmt" }
+"aqua:EmbarkStudios/cargo-deny" = "0.20.2"
+"aqua:nextest-rs/nextest/cargo-nextest" = "0.9.149"
+
+[tasks.lint]
+description = "Format, clippy, and supply-chain checks for Seriesgate"
+run = [
+  "cargo fmt --all --check",
+  "cargo clippy --workspace --all-targets -- -D warnings",
+  "cargo deny check",
+]
+
+[tasks.test]
+description = "Run Seriesgate workspace tests via cargo-nextest"
+run = "cargo nextest run --workspace --locked"
+
+[tasks.build]
+description = "Build release binary for Seriesgate"
+run = "cargo build --locked --release -p seriesgate"
+
+[tasks.check]
+description = "Full repository validation gate"
+depends = ["lint", "test"]

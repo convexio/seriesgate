@@ -1,0 +1,5 @@
+# cargo-nextest configuration for Seriesgate workspace tests.
+
+[profile.default]
+# Terminate a wedged test after 3 minutes instead of burning the CI timeout.
+slow-timeout = { period = "60s", terminate-after = 3 }
