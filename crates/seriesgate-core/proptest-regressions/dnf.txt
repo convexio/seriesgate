@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 0e26df38afb07ff98701d7d75b617176bde561c134dd6add164c79cda6ac5e38 # shrinks to raw_clauses = [ConjunctiveClause { matchers: [LabelMatcher { name: "env", op: Eq, value: "" }, LabelMatcher { name: "env", op: Neq, value: "prod" }] }, ConjunctiveClause { matchers: [LabelMatcher { name: "env", op: Eq, value: "" }] }], sample_labels = [{}]
