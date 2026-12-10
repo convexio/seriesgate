@@ -70,7 +70,7 @@ jobs:
       - uses: anchore/sbom-action/download-syft@v0
       - uses: azure/setup-helm@v4
         with:
-          version: v3.17.3
+          version: v4.3.1
 
       - name: Build & push multi-arch distroless OCI image
         id: oci
@@ -109,19 +109,21 @@ jobs:
         run: |
           cosign sign --yes "${{ steps.oci.outputs.image }}@${{ steps.oci.outputs.digest }}"
 
+      - name: Package & push Helm OCI chart
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          VERSION="${GITHUB_REF_NAME#v}"
+          printf '%s' "${GITHUB_TOKEN}" | helm registry login "${REGISTRY}" --username "${GITHUB_ACTOR}" --password-stdin
+          helm package charts/seriesgate --version "${VERSION}" --app-version "${VERSION}" -d dist
+          helm push "dist/seriesgate-${VERSION}.tgz" "oci://${REGISTRY}/${GITHUB_REPOSITORY_OWNER,,}/charts"
+
       - name: Generate SPDX SBOM and SHA-256 checksums
         run: |
           set -eu
           syft dir:. -o spdx-json="dist/seriesgate-${GITHUB_REF_NAME}.spdx.json"
-          (cd dist && sha256sum seriesgate-*.tar.gz seriesgate-*.spdx.json > checksums.txt)
-
-      - name: Package & push Helm OCI chart
-        run: |
-          set -eu
-          VERSION="${GITHUB_REF_NAME#v}"
-          helm registry login "${REGISTRY}" --username "${GITHUB_ACTOR}" --password "${GITHUB_TOKEN}"
-          helm package charts/seriesgate --version "${VERSION}" --app-version "${VERSION}" -d dist
-          helm push "dist/seriesgate-${VERSION}.tgz" "oci://${REGISTRY}/${GITHUB_REPOSITORY_OWNER,,}/charts"
+          (cd dist && sha256sum seriesgate-*.tar.gz seriesgate-*.tgz seriesgate-*.spdx.json > checksums.txt)
 
       - name: Create GitHub Release
         env:
