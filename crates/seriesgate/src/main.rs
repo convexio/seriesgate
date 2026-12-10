@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use arc_swap::ArcSwap;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use seriesgate::api::proxy_router;
@@ -9,8 +10,9 @@ use seriesgate::explain::{ExplainRequest, explain_query, format_explain_text};
 use seriesgate::metrics::metrics_router;
 use seriesgate::state::{AppState, RuntimeState, load_config_file};
 use seriesgate::tls_server::serve_tls;
-use seriesgate_core::{CallerClass, EndpointKind, RemoteConfig, ServerTlsConfig};
+use seriesgate_core::{CallerClass, EndpointKind, RemoteConfig, ServerTlsConfig, StoreFilterConfig};
 use seriesgate_remote::{PollOutcome, RemoteClient};
+use seriesgate_storeapi::serve_store_filter;
 use tokio::net::TcpListener;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -58,6 +60,14 @@ impl From<CliEndpoint> for EndpointKind {
             CliEndpoint::QueryExemplars => Self::QueryExemplars,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum ServeMode {
+    /// Run the Prometheus HTTP/HTTPS proxy (and StoreAPI filter if `[store_filter].enabled = true`).
+    Proxy,
+    /// Run only the Thanos StoreAPI gRPC LBAC filter (`[store_filter]`) plus self-metrics.
+    StoreFilter,
 }
 
 #[derive(Debug, Subcommand)]
@@ -113,11 +123,14 @@ enum Command {
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         format: OutputFormat,
     },
-    /// Run the Seriesgate HTTP proxy and self-metrics servers.
+    /// Run the Seriesgate HTTP proxy and/or Thanos StoreAPI gRPC LBAC filter and self-metrics servers.
     Serve {
         /// Path to the TOML configuration file.
         #[arg(short, long)]
         config: PathBuf,
+        /// Execution mode (`proxy` or `store-filter`).
+        #[arg(long, value_enum, default_value_t = ServeMode::Proxy)]
+        mode: ServeMode,
     },
 }
 
@@ -141,7 +154,7 @@ fn main() -> ExitCode {
             let req = ExplainRequest { caller: caller.into(), groups, folder, endpoint: endpoint.into(), query, start, end, step, lookback_delta, now };
             run_explain(&config, &req, format)
         }
-        Command::Serve { config } => run_serve(config),
+        Command::Serve { config, mode } => run_serve(config, mode),
     }
 }
 
@@ -214,7 +227,7 @@ fn run_explain(path: &Path, req: &ExplainRequest, format: OutputFormat) -> ExitC
     }
 }
 
-fn run_serve(config_path: PathBuf) -> ExitCode {
+fn run_serve(config_path: PathBuf, mode: ServeMode) -> ExitCode {
     tracing_subscriber::fmt().with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))).json().init();
 
     let cfg = match load_config_file(&config_path) {
@@ -228,6 +241,12 @@ fn run_serve(config_path: PathBuf) -> ExitCode {
     let metrics_addr = cfg.metrics_listen.clone();
     let remote_cfg = cfg.remote.clone();
     let tls_cfg = cfg.tls.clone();
+    let store_filter_cfg = cfg.store_filter.clone().filter(|s| s.enabled);
+
+    if mode == ServeMode::StoreFilter && store_filter_cfg.is_none() {
+        error!("--mode store-filter requires [store_filter] with enabled = true");
+        return ExitCode::FAILURE;
+    }
 
     let runtime = match RuntimeState::from_config(cfg) {
         Ok(r) => r,
@@ -245,7 +264,8 @@ fn run_serve(config_path: PathBuf) -> ExitCode {
         }
     };
 
-    match rt.block_on(serve_async(Arc::new(AppState::new(runtime, Some(config_path))), listen_addr, metrics_addr, remote_cfg, tls_cfg)) {
+    match rt.block_on(serve_async(Arc::new(AppState::new(runtime, Some(config_path))), mode, listen_addr, metrics_addr, remote_cfg, tls_cfg, store_filter_cfg))
+    {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             error!(error = %err, "seriesgate server exited with error");
@@ -256,15 +276,33 @@ fn run_serve(config_path: PathBuf) -> ExitCode {
 
 async fn serve_async(
     state: Arc<AppState>,
+    mode: ServeMode,
     listen_addr: String,
     metrics_addr: String,
     remote_cfg: Option<RemoteConfig>,
     tls_cfg: Option<ServerTlsConfig>,
+    store_filter_cfg: Option<StoreFilterConfig>,
 ) -> Result<(), String> {
-    let proxy_listener = TcpListener::bind(&listen_addr).await.map_err(|err| format!("failed to bind {listen_addr}: {err}"))?;
+    let proxy_listener = if mode == ServeMode::Proxy {
+        Some(TcpListener::bind(&listen_addr).await.map_err(|err| format!("failed to bind {listen_addr}: {err}"))?)
+    } else {
+        None
+    };
     let metrics_listener = TcpListener::bind(&metrics_addr).await.map_err(|err| format!("failed to bind {metrics_addr}: {err}"))?;
+    let store_listener = if let Some(sf) = &store_filter_cfg {
+        Some(TcpListener::bind(&sf.listen).await.map_err(|err| format!("failed to bind store_filter {}: {err}", sf.listen))?)
+    } else {
+        None
+    };
 
-    info!(listen = %listen_addr, metrics_listen = %metrics_addr, tls = tls_cfg.is_some(), "seriesgate listening");
+    info!(
+        mode = ?mode,
+        listen = %listen_addr,
+        metrics_listen = %metrics_addr,
+        tls = tls_cfg.is_some(),
+        store_filter = store_filter_cfg.is_some(),
+        "seriesgate listening"
+    );
 
     // Optional Phase 2 open HTTP remote-config pull & heartbeat loops.
     if let Some(rcfg) = remote_cfg {
@@ -337,18 +375,30 @@ async fn serve_async(
     }
 
     let proxy_app = proxy_router(Arc::clone(&state));
+    let store_cfg_swap = Arc::new(ArcSwap::from_pointee(state.runtime().config.clone()));
     let metrics_app = metrics_router(state);
 
     let metrics_srv = async { axum::serve(metrics_listener, metrics_app).with_graceful_shutdown(shutdown_signal()).await.map_err(|err| err.to_string()) };
     let proxy_srv = async {
-        if let Some(tls) = &tls_cfg {
-            serve_tls(proxy_listener, proxy_app, tls, shutdown_signal()).await
-        } else {
-            axum::serve(proxy_listener, proxy_app).with_graceful_shutdown(shutdown_signal()).await.map_err(|err| err.to_string())
+        match proxy_listener {
+            Some(listener) => {
+                if let Some(tls) = &tls_cfg {
+                    serve_tls(listener, proxy_app, tls, shutdown_signal()).await
+                } else {
+                    axum::serve(listener, proxy_app).with_graceful_shutdown(shutdown_signal()).await.map_err(|err| err.to_string())
+                }
+            }
+            None => Ok(()),
+        }
+    };
+    let store_srv = async {
+        match (store_listener, store_filter_cfg) {
+            (Some(listener), Some(sf)) => serve_store_filter(listener, store_cfg_swap, sf, shutdown_signal()).await.map_err(|err| err.to_string()),
+            _ => Ok(()),
         }
     };
 
-    tokio::try_join!(proxy_srv, metrics_srv)?;
+    tokio::try_join!(proxy_srv, metrics_srv, store_srv)?;
     info!("seriesgate shut down cleanly");
     Ok(())
 }
