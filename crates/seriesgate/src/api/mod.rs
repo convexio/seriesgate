@@ -17,7 +17,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::json;
 use seriesgate_core::{CallerClass, DnfPolicy, EndpointKind, MatchOp, PoolConfig, ResolvedAccess, RouteRule};
-use seriesgate_identity::{CallerIdentity, CallerKind, IdentityError};
+use seriesgate_identity::{CallerIdentity, CallerKind, IdentityError, PeerIdentity};
 use tracing::info;
 
 use crate::params::ParamMap;
@@ -60,9 +60,14 @@ async fn handle_default_deny() -> Response {
     prom_error(StatusCode::NOT_FOUND, "not_found", "endpoint is not exposed by seriesgate")
 }
 
-/// Authenticate caller headers and resolve effective DNF LBAC access.
-pub async fn authenticate_and_resolve(state: &AppState, runtime: &RuntimeState, headers: &HeaderMap) -> Result<AuthorizedCaller, Response> {
-    let identity = match runtime.verifier.verify_read_caller(headers, None).await {
+/// Authenticate caller headers (and optional verified mTLS peer certificate) and resolve effective DNF LBAC access.
+pub async fn authenticate_and_resolve(
+    state: &AppState,
+    runtime: &RuntimeState,
+    headers: &HeaderMap,
+    peer: Option<&PeerIdentity>,
+) -> Result<AuthorizedCaller, Response> {
+    let identity = match runtime.verifier.verify_read_caller(headers, peer).await {
         Ok(id) => id,
         Err(err) => {
             state.metrics.inc_rbac("unauthenticated");

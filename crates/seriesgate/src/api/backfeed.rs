@@ -3,22 +3,23 @@
 use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use seriesgate_identity::PeerIdentity;
 
 use crate::api::prom_error;
 use crate::state::AppState;
 
-pub async fn handle_write(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
-    handle_backfeed(state, headers, body, "/api/v1/write").await
+pub async fn handle_write(State(state): State<Arc<AppState>>, peer: Option<Extension<PeerIdentity>>, headers: HeaderMap, body: Bytes) -> Response {
+    handle_backfeed(state, peer.map(|Extension(p)| p), headers, body, "/api/v1/write").await
 }
 
-pub async fn handle_push(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> Response {
-    handle_backfeed(state, headers, body, "/api/v1/push").await
+pub async fn handle_push(State(state): State<Arc<AppState>>, peer: Option<Extension<PeerIdentity>>, headers: HeaderMap, body: Bytes) -> Response {
+    handle_backfeed(state, peer.map(|Extension(p)| p), headers, body, "/api/v1/push").await
 }
 
-async fn handle_backfeed(state: Arc<AppState>, headers: HeaderMap, body: Bytes, path: &str) -> Response {
+async fn handle_backfeed(state: Arc<AppState>, peer: Option<PeerIdentity>, headers: HeaderMap, body: Bytes, path: &str) -> Response {
     let runtime = state.runtime();
     let Some(bridge) = &runtime.backfeed else {
         return prom_error(StatusCode::NOT_FOUND, "not_found", "remote-write backfeed is disabled");
@@ -27,7 +28,7 @@ async fn handle_backfeed(state: Arc<AppState>, headers: HeaderMap, body: Bytes, 
         return prom_error(StatusCode::NOT_FOUND, "not_found", format!("backfeed endpoint '{path}' is not enabled"));
     }
 
-    let caller = match runtime.verifier.verify_write_caller(&headers, None) {
+    let caller = match runtime.verifier.verify_write_caller(&headers, peer.as_ref()) {
         Ok(id) => id,
         Err(err) => {
             state.metrics.observe_backfeed(path, StatusCode::UNAUTHORIZED, 0, 0);

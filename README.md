@@ -23,18 +23,20 @@ flowchart LR
 
 ## Status
 
-**Phase 1 (`v0.1.0`) Standalone MVP implemented:**
+**Phase 1 (`v0.1.0`) & Phase 2 (`v0.2.0`+) implemented:**
 
-- `seriesgate-core` — TOML configuration schema, `PromDuration`, exact DNF LBAC algebra, and route classifier
+- `seriesgate-core` — TOML configuration schema, `PromDuration`, `file://` & `${ENV}` secret resolution, exact DNF LBAC algebra, and route classifier
 - `seriesgate-promql` — PromQL AST effective time-range analyzer, DNF selector rewriter, and `match[]` enforcer
-- `seriesgate-identity` — OIDC/JWKS, `X-Grafana-Id`, transport-authenticated `X-Grafana-User`, non-escalating `FromAlert`, and LDAPS resolver (NetIQ eDirectory, Active Directory, OpenLDAP)
+- `seriesgate-identity` — OIDC/JWKS, `X-Grafana-Id`, inbound TLS/mTLS (`PeerIdentity` CN extraction), transport-authenticated `X-Grafana-User`, non-escalating `FromAlert`, and LDAPS resolver (NetIQ eDirectory, Active Directory, OpenLDAP)
 - `seriesgate-backfeed` — Snappy/zstd Grafana Remote Write bridge to Thanos Receive with bit-exact `StaleNaN` preservation and HA deduplication
-- `seriesgate` — Default-deny Axum HTTP proxy, self-metrics (`/metrics`, `/healthz`, `/readyz`), SIGHUP hot-reload, `check-config`, and `explain` CLI
+- `seriesgate-remote` — Open HTTP remote-config pull (`If-None-Match` / SHA-256), atomic disk cache, rollback-safe `ArcSwap` reload, and periodic JSON heartbeat
+- `seriesgate` — Default-deny Axum HTTP/HTTPS (mTLS) proxy, self-metrics (`/metrics`, `/healthz`, `/readyz`), SIGHUP hot-reload, `check-config`, and `explain` CLI
 - Packaging — Non-root distroless `Dockerfile`, Helm chart (`charts/seriesgate/`), and Docker Compose E2E harness (`tests/e2e/`)
 
 See:
 
 - [Architecture Specification](docs/architecture.md)
+- [Open Remote-Config Protocol](docs/remote-config.md)
 - [Implementation Roadmap & Plan](docs/roadmap.md)
 
 ## Quickstart
