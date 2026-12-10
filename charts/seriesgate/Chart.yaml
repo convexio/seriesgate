@@ -2,8 +2,8 @@ apiVersion: v2
 name: seriesgate
 description: Workload-aware Thanos query router, LDAP/OIDC LBAC proxy, and Grafana alert backfeed bridge
 type: application
-version: 0.4.0
-appVersion: "0.4.0"
+version: 0.5.0
+appVersion: "0.5.0"
 home: https://github.com/convexio/seriesgate
 keywords:
   - thanos
