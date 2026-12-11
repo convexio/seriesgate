@@ -23,26 +23,37 @@ flowchart LR
 
 ## Status
 
-**Standalone v0.4.0+ / v1.0.0-rc.1 feature-complete:**
+**Standalone `v0.5.0` feature-complete (pre-`v1.0.0` field validation):**
 
 - `seriesgate-core` — TOML configuration schema, `PromDuration`, `file://` & `${ENV}` secret resolution, exact DNF LBAC algebra, and route classifier
 - `seriesgate-promql` — PromQL AST effective time-range analyzer, DNF selector rewriter, and `match[]` enforcer
-- `seriesgate-identity` — OIDC/JWKS, `X-Grafana-Id`, inbound TLS/mTLS (`PeerIdentity` CN extraction), transport-authenticated `X-Grafana-User`, non-escalating `FromAlert`, and LDAPS resolver (NetIQ eDirectory, Active Directory, OpenLDAP)
-- `seriesgate-backfeed` — Snappy/zstd Grafana Remote Write bridge to Thanos Receive with bit-exact `StaleNaN` preservation and HA deduplication
+- `seriesgate-identity` — OIDC/JWKS, `X-Grafana-Id`, inbound & outbound `X25519MLKEM768` hybrid PQC TLS/mTLS (`PeerIdentity` CN extraction) with live certificate/CA hot-reload, transport-authenticated `X-Grafana-User`, non-escalating `FromAlert`, and LDAPS resolver (NetIQ eDirectory, Active Directory, OpenLDAP)
+- `seriesgate-backfeed` — Snappy/zstd Grafana Remote Write bridge to Thanos Receive with bit-exact `StaleNaN` preservation, HA deduplication, and optional synthetic `ALERTS_FOR_STATE` derivation
 - `seriesgate-remote` — Open HTTP remote-config pull (`If-None-Match` / SHA-256), atomic disk cache, rollback-safe `ArcSwap` reload, and periodic JSON heartbeat
-- `seriesgate-storeapi` — Optional Thanos StoreAPI HTTP/2 gRPC LBAC filter (`--mode store-filter` / `[store_filter]`) enforcing arbitrary multi-dimensional DNF policies directly on `Series`, `LabelNames`, and `LabelValues` streams
+- `seriesgate-storeapi` — Optional Thanos StoreAPI HTTP/2 gRPC LBAC filter (`--mode store-filter` / `[store_filter]`) with inbound/upstream TLS/mTLS enforcing arbitrary multi-dimensional DNF policies directly on `Series`, `LabelNames`, and `LabelValues` streams
 - `seriesgate` — Default-deny Axum HTTP/HTTPS (mTLS) proxy, cross-tier `query_range` splitting & matrix stitching (`[split]`), W3C `traceparent` propagation, self-metrics (`/metrics`, `/healthz`, `/readyz`), SIGHUP hot-reload, `check-config`, and `explain` CLI
-- Packaging & Releases — Non-root distroless `Dockerfile`, Helm chart (`charts/seriesgate/`), Docker Compose E2E harness (`tests/e2e/`), multi-arch OCI + Cosign + SPDX SBOM release pipeline
+- Packaging & Releases — Non-root distroless `Dockerfile`, Helm chart (`charts/seriesgate/` with TLS, StoreAPI, `remoteConfig`, `NetworkPolicy`, `PrometheusRule`), Grafana overview dashboard ([dashboards/seriesgate-overview.json](dashboards/seriesgate-overview.json)), Docker Compose E2E harness (`tests/e2e/`), and multi-arch OCI + Cosign + SPDX SBOM release pipeline
 
-See:
+### Documentation
 
-- [Architecture Specification](docs/architecture.md)
-- [Open Remote-Config Protocol](docs/remote-config.md)
-- [Hot-Path Benchmarks](docs/benchmarks.md)
-- [Implementation Roadmap & Plan](docs/roadmap.md)
+- [Getting Started](docs/getting-started.md) — Helm OCI install, binary setup, Cosign verification, and Grafana/Thanos quickstart
+- [RBAC & LBAC Cookbook](docs/rbac-cookbook.md) — OIDC, NetIQ eDirectory, Active Directory, OpenLDAP, DNF rules, and `seriesgate explain`
+- [Grafana Alert & Recording-Rule Backfeed Guide](docs/backfeed-guide.md) — `state_history`, HA dedup, and `ALERTS_FOR_STATE`
+- [Deployment Topologies](docs/deployment-topologies.md) — HTTP-only, cross-tier split, StoreAPI gRPC filter, and PQC mTLS + `cert-manager` live reload
+- [Architecture Specification](docs/architecture.md) · [Open Remote-Config Protocol](docs/remote-config.md) · [Hot-Path Benchmarks](docs/benchmarks.md) · [Roadmap](docs/roadmap.md)
 - [Changelog](CHANGELOG.md) · [Security Policy](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 ## Quickstart
+
+### Install via Helm OCI
+
+```sh
+helm install seriesgate oci://ghcr.io/convexio/charts/seriesgate \
+  --version 0.5.0 \
+  --namespace monitoring --create-namespace
+```
+
+### Run Locally / CLI Simulation
 
 ```sh
 # Validate configuration offline
