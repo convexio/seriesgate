@@ -27,7 +27,7 @@ jobs:
       helm_changed: ${{ steps.scope.outputs.helm_changed }}
     steps:
       - name: Checkout repository
-        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/git-checkout@main
+        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/git-checkout@v1
         with:
           token: ${{ github.token }}
           fetch_depth: "50"
@@ -37,7 +37,7 @@ jobs:
 
       - name: Plan verified-tree reuse
         id: verified_tree
-        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/verified-tree-plan@main
+        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/verified-tree-plan@v1
         with:
           token: ${{ github.token }}
           ci_cache_url: ${{ env.CI_CACHE_URL }}
@@ -48,32 +48,15 @@ jobs:
           REPO_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          rust_changed="true"
-          helm_changed="true"
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ] && [ -n "${GITHUB_BASE_REF:-}" ]; then
-            auth="$(printf 'x-access-token:%s' "$REPO_TOKEN" | base64 | tr -d '\n')"
-            if git -c "http.${GITHUB_SERVER_URL}/.extraheader=Authorization: Basic ${auth}" \
-              fetch --no-tags --depth=50 origin "${GITHUB_BASE_REF}:refs/remotes/origin/${GITHUB_BASE_REF}" 2>/dev/null; then
-              changed="$(git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" 2>/dev/null || true)"
-              if [ -n "$changed" ]; then
-                if ! printf '%s\n' "$changed" | grep -Evq '^(docs/|charts/|scripts/chart-check|README\.md|AGENTS\.md|CLAUDE\.md|LICENSE|\.forgejo/CODEOWNERS)'; then
-                  rust_changed="false"
-                fi
-                if ! printf '%s\n' "$changed" | grep -Eq '^(charts/|scripts/chart-check|\.forgejo/workflows/check\.yaml)'; then
-                  helm_changed="false"
-                fi
-              fi
-            fi
-          fi
-          echo "rust_changed=$rust_changed" >> "$GITHUB_OUTPUT"
-          echo "helm_changed=$helm_changed" >> "$GITHUB_OUTPUT"
-          echo "Scope: skip_check=${{ steps.verified_tree.outputs.skip_check }} rust_changed=$rust_changed helm_changed=$helm_changed"
+          ci-kit scope --token "$REPO_TOKEN" \
+            --exclude 'rust_changed=^(docs/|charts/|scripts/chart-check|README\.md|AGENTS\.md|CLAUDE\.md|LICENSE|\.forgejo/CODEOWNERS)' \
+            --include 'helm_changed=^(charts/|scripts/chart-check|\.forgejo/workflows/check\.yaml)'
 
   secrets:
     name: Secrets
     needs: [plan]
     if: needs.plan.outputs.skip_check != 'true'
-    uses: ops/ci-kit/.forgejo/workflows/secrets.yaml@main
+    uses: ops/ci-kit/.forgejo/workflows/secrets.yaml@v1
 
   rust-check:
     name: Rust Check (Linux)
@@ -81,7 +64,7 @@ jobs:
     if: needs.plan.outputs.skip_check != 'true' && needs.plan.outputs.rust_changed == 'true'
     runs-on: ci-kata-large
     container:
-      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/rust-ci:main-1092@sha256:4635cecf78fc8b1067e4eedbe8072a22a05bbdbeb12c06e3c61e1e6efb1f57e2
+      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/rust-ci:main-1593@sha256:434a15616bebcff1073722b2c4b74d7b3b4c5469c71778e00c23f8e8370ec14a
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: "0"
@@ -94,57 +77,45 @@ jobs:
       SCCACHE_WEBDAV_DISABLE_CREATE_DIR: "true"
     steps:
       - name: Checkout repository
-        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/git-checkout@main
+        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/git-checkout@v1
         with:
           token: ${{ github.token }}
+
+      - name: Restore Cargo registry cache
+        id: cargo_cache
+        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/cargo-cache@v1
+        with:
+          mode: restore
+          ci_cache_url: ${{ env.CI_CACHE_URL }}
+          cargo_home: /tmp/cargo
 
       - name: Run rustfmt, cargo-deny, clippy, and nextest
         run: |
           set -eu
-          mkdir -p "$CARGO_HOME"
-          lock_key="$(sha256sum Cargo.lock | cut -c1-16)"
-          cargo_cache_url="${CI_CACHE_URL}/cargo-home/${lock_key}.tar.zst"
-          cargo_hit="0"
-          if curl -fsS --max-time 15 "$cargo_cache_url" | tar --zstd -xf - -C "$CARGO_HOME" 2>/dev/null; then
-            cargo_hit="1"
-          fi
           sccache --zero-stats || true
           cargo fmt --all --check
           cargo deny check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo-nextest nextest run --workspace --locked
           sccache --show-stats || true
-          if [ "$cargo_hit" = "0" ]; then
-            tar --zstd -cf /tmp/cargo-home.tar.zst -C "$CARGO_HOME" registry 2>/dev/null \
-              && curl -fsS --max-time 30 -T /tmp/cargo-home.tar.zst "$cargo_cache_url" >/dev/null 2>&1 || true
-          fi
+
+      - name: Save Cargo registry cache
+        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/cargo-cache@v1
+        with:
+          mode: save
+          ci_cache_url: ${{ env.CI_CACHE_URL }}
+          cargo_home: /tmp/cargo
+          cache_hit: ${{ steps.cargo_cache.outputs.cache_hit }}
 
   helm-check:
     name: Helm Chart Check
     needs: [plan]
     if: needs.plan.outputs.skip_check != 'true' && needs.plan.outputs.helm_changed == 'true'
-    runs-on: ci-kata
-    container:
-      image: docker.io/alpine/helm:4.3.1@sha256:e3f8d5c462d75470fbb1fce79ad5c20063657096d1f98c0fcea869e2600e2e5e
-    env:
-      HELM_PLUGINS: /tmp/helm-plugins
-    steps:
-      - name: Checkout repository
-        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/git-checkout@main
-        with:
-          token: ${{ github.token }}
-
-      - name: Lint, unit test, and schema-validate Helm chart
-        run: |
-          set -eu
-          mkdir -p "$HELM_PLUGINS/helm-unittest" /tmp/bin
-          wget -q -O /tmp/unittest.tgz https://github.com/helm-unittest/helm-unittest/releases/download/v1.2.1/helm-unittest-linux-amd64-1.2.1.tgz
-          echo '48e86ecc1467b009630e5954375e5d8494139f73b466df5fe8c04fa45b634939  /tmp/unittest.tgz' | sha256sum -c -
-          tar -xzf /tmp/unittest.tgz -C "$HELM_PLUGINS/helm-unittest"
-          wget -q -O /tmp/kubeconform.tgz https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz
-          echo '9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883  /tmp/kubeconform.tgz' | sha256sum -c -
-          tar -xzf /tmp/kubeconform.tgz -C /tmp/bin kubeconform
-          PATH="/tmp/bin:$PATH" scripts/chart-check --strict
+    uses: ops/ci-kit/.forgejo/workflows/helm-check.yaml@v1
+    with:
+      charts_dir: charts
+      release_name: seriesgate
+      strict: true
 
   check:
     name: Check
@@ -153,7 +124,7 @@ jobs:
     runs-on: ci-kata
     steps:
       - name: Record verified tree hint
-        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/verified-tree-record@main
+        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/verified-tree-record@v1
         with:
           tree_sha: ${{ needs.plan.outputs.tree_sha }}
           ci_cache_url: ${{ env.CI_CACHE_URL }}
@@ -166,7 +137,7 @@ jobs:
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     runs-on: ci-kata-large
     container:
-      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/rust-ci:main-1092@sha256:4635cecf78fc8b1067e4eedbe8072a22a05bbdbeb12c06e3c61e1e6efb1f57e2
+      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/rust-ci:main-1593@sha256:434a15616bebcff1073722b2c4b74d7b3b4c5469c71778e00c23f8e8370ec14a
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: "0"
@@ -178,9 +149,16 @@ jobs:
       SCCACHE_WEBDAV_DISABLE_CREATE_DIR: "true"
     steps:
       - name: Checkout repository
-        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/git-checkout@main
+        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/git-checkout@v1
         with:
           token: ${{ github.token }}
+
+      - name: Restore Cargo registry cache
+        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/cargo-cache@v1
+        with:
+          mode: restore
+          ci_cache_url: ${{ env.CI_CACHE_URL }}
+          cargo_home: /tmp/cargo
 
       - name: Build release binary and publish non-root distroless image
         env:
@@ -195,9 +173,6 @@ jobs:
           fi
 
           mkdir -p "$CARGO_HOME" .release/usr/local/bin
-          lock_key="$(sha256sum Cargo.lock | cut -c1-16)"
-          cargo_cache_url="${CI_CACHE_URL}/cargo-home/${lock_key}.tar.zst"
-          curl -fsS --max-time 15 "$cargo_cache_url" | tar --zstd -xf - -C "$CARGO_HOME" 2>/dev/null || true
 
           sccache --zero-stats || true
           cargo build --locked --release -p seriesgate --bin seriesgate
