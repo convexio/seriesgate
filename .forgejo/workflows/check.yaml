@@ -32,6 +32,9 @@ jobs:
           token: ${{ github.token }}
           fetch_depth: "50"
 
+      - name: Check public repository hygiene
+        run: bash scripts/check-public-hygiene.sh
+
       - name: Plan verified-tree reuse
         id: verified_tree
         uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/verified-tree-plan@main
