@@ -1,6 +1,8 @@
 //! Pure query-tier route classification.
 
+use crate::{DnfPolicy, MatchOp};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use thiserror::Error;
 
 use crate::config::{Config, RouteRule};
@@ -64,54 +66,107 @@ pub enum RouteError {
     NoMatchingRoute { caller: CallerClass, endpoint: EndpointKind, age_ms: u64, span_ms: u64 },
 }
 
+/// Extract deterministic tenant values from a caller's DNF policy for `tenant_regexes` routing.
+pub fn extract_policy_tenants(dnf: &DnfPolicy) -> Vec<String> {
+    let mut tenants = BTreeSet::new();
+    for clause in dnf.clauses() {
+        for m in clause.matchers() {
+            if matches!(m.name.as_str(), "tenant_id" | "tenant") {
+                match m.op {
+                    MatchOp::Eq => {
+                        tenants.insert(m.value.clone());
+                    }
+                    MatchOp::Re => {
+                        for part in m.value.split('|') {
+                            if !part.is_empty() {
+                                tenants.insert(part.to_owned());
+                            }
+                        }
+                    }
+                    MatchOp::Neq | MatchOp::Nre => {}
+                }
+            }
+        }
+    }
+    tenants.into_iter().collect()
+}
+
+/// First predicate that rejects this request, in dispatch order.
+pub fn route_mismatch(rule: &RouteRule, ctx: &QueryContext) -> Option<&'static str> {
+    let age_ms = ctx.effective_age_ms();
+    let span_ms = ctx.effective_span_ms();
+    let pred = &rule.when;
+
+    if let Some(expected_caller) = pred.caller
+        && expected_caller != ctx.caller
+    {
+        return Some("caller");
+    }
+    if !pred.endpoints.is_empty() && !pred.endpoints.contains(&ctx.endpoint) {
+        return Some("endpoints");
+    }
+    if let Some(max_age) = pred.max_age
+        && age_ms > max_age.as_millis()
+    {
+        return Some("max_age");
+    }
+    if let Some(min_age) = pred.min_age
+        && age_ms < min_age.as_millis()
+    {
+        return Some("min_age");
+    }
+    if let Some(max_span) = pred.max_span
+        && span_ms > max_span.as_millis()
+    {
+        return Some("max_span");
+    }
+    if let Some(min_span) = pred.min_span
+        && span_ms < min_span.as_millis()
+    {
+        return Some("min_span");
+    }
+    if !pred.tenant_regexes.is_empty() {
+        let matched = !ctx.tenants.is_empty()
+            && ctx.tenants.iter().all(|tenant| pred.tenant_regexes.iter().any(|pat| compile_anchored_regex("tenant", pat).is_ok_and(|re| re.is_match(tenant))));
+        if !matched {
+            return Some("tenant_regexes");
+        }
+    }
+    None
+}
+
+impl crate::PoolConfig {
+    /// Enumerate enforced upstream parameters after sanitizing client overrides.
+    pub fn for_each_override(&self, endpoint: EndpointKind, mut set: impl FnMut(&'static str, String)) {
+        let is_query_endpoint = matches!(endpoint, EndpointKind::Query | EndpointKind::QueryRange | EndpointKind::QueryExemplars);
+        let is_thanos_param_endpoint = is_query_endpoint || matches!(endpoint, EndpointKind::Series | EndpointKind::Labels | EndpointKind::LabelValues);
+
+        if is_thanos_param_endpoint {
+            if let Some(res) = &self.max_source_resolution {
+                set("max_source_resolution", res.clone());
+            }
+            if let Some(partial) = self.partial_response {
+                set("partial_response", partial.to_string());
+            }
+            if self.enforce_dedup {
+                set("dedup", "true".to_owned());
+            }
+        }
+        if is_query_endpoint && let Some(engine) = &self.engine {
+            set("engine", engine.clone());
+        }
+    }
+}
+
 /// Match `ctx` against `cfg.routes` in declaration order (fail-closed if none matches).
 pub fn classify_route<'a>(cfg: &'a Config, ctx: &QueryContext) -> Result<&'a RouteRule, RouteError> {
     let age_ms = ctx.effective_age_ms();
     let span_ms = ctx.effective_span_ms();
 
-    for rule in &cfg.routes {
-        let pred = &rule.when;
-
-        if let Some(expected_caller) = pred.caller
-            && expected_caller != ctx.caller
-        {
-            continue;
-        }
-        if !pred.endpoints.is_empty() && !pred.endpoints.contains(&ctx.endpoint) {
-            continue;
-        }
-        if let Some(max_age) = pred.max_age
-            && age_ms > max_age.as_millis()
-        {
-            continue;
-        }
-        if let Some(min_age) = pred.min_age
-            && age_ms < min_age.as_millis()
-        {
-            continue;
-        }
-        if let Some(max_span) = pred.max_span
-            && span_ms > max_span.as_millis()
-        {
-            continue;
-        }
-        if let Some(min_span) = pred.min_span
-            && span_ms < min_span.as_millis()
-        {
-            continue;
-        }
-        if !pred.tenant_regexes.is_empty() {
-            let matched = !ctx.tenants.is_empty()
-                && ctx
-                    .tenants
-                    .iter()
-                    .all(|tenant| pred.tenant_regexes.iter().any(|pat| compile_anchored_regex("tenant", pat).is_ok_and(|re| re.is_match(tenant))));
-            if !matched {
-                continue;
-            }
-        }
-        return Ok(rule);
-    }
-
-    Err(RouteError::NoMatchingRoute { caller: ctx.caller, endpoint: ctx.endpoint, age_ms, span_ms })
+    cfg.routes.iter().find(|rule| route_mismatch(rule, ctx).is_none()).ok_or(RouteError::NoMatchingRoute {
+        caller: ctx.caller,
+        endpoint: ctx.endpoint,
+        age_ms,
+        span_ms,
+    })
 }

@@ -782,6 +782,18 @@ impl Config {
         self.compile_resolved_access(&matched)
     }
 
+    /// Resolve an authenticated alert request. A missing required folder is forbidden.
+    pub fn resolve_alert_access(&self, folder: Option<&str>) -> Result<Option<ResolvedAccess>, ConfigError> {
+        if let Some(folder) = folder {
+            return self.resolve_access_for_folder(folder).map(Some);
+        }
+        Ok(self.auth.alerting.allow_unscoped.then(|| ResolvedAccess {
+            matched_policy_names: vec!["<alerting-unscoped>".to_owned()],
+            dnf: DnfPolicy::unrestricted(),
+            admin_endpoints: false,
+        }))
+    }
+
     /// Resolve effective LBAC access for a Grafana alerting folder (`X-Rule-Folder`).
     pub fn resolve_access_for_folder(&self, folder: &str) -> Result<ResolvedAccess, ConfigError> {
         let matched: Vec<&AccessPolicy> = self.policies.iter().filter(|p| p.folders.iter().any(|f| f == folder)).collect();

@@ -66,7 +66,19 @@ Seriesgate parses every PromQL expression with `promql-parser` and walks the AST
 
 ### 2.2 Pool Classification Rules
 
-Ordered routing rules match on caller class, effective recency/span, target tenant/criticality, endpoint type, and query cost heuristics:
+The HTTP proxy and `seriesgate explain` call `seriesgate_promql::plan_query` after
+access resolution. Range requests require start, end and a positive step. A
+missing alert folder requires explicit `allow_unscoped`. A denied or locally
+empty result has no upstream. An eligible interactive range split takes
+precedence over ordinary routes and has two grid-aligned targets.
+
+Otherwise the first matching rule wins. Predicates cover caller, endpoint,
+effective age and span, and tenant hints. A tenant filter requires at least
+one hint and every hint must match a pattern. Hints derive from equality
+values and pipe-separated regex fragments on `tenant` or `tenant_id`.
+Selector enforcement uses the full policy independently. The core exposes
+the first failed predicate for each rule and the enforced pool parameters.
+Metadata and filtered response handlers retain their endpoint-specific logic.
 
 | Class | Predicate Example | Target Pool & Parameters |
 |---|---|---|
@@ -74,7 +86,7 @@ Ordered routing rules match on caller class, effective recency/span, target tena
 | **Operational** | `effective_min_time >= now - 9d` and `effective_span <= 24h` | `operational` QFE/Query connected only to Thanos Receive ingesters; `max_source_resolution=0s`, short timeout (`15s`), zero Store Gateway / S3 blast radius |
 | **Analytical** | `effective_min_time < now - 9d` or `effective_span > 24h` | `analytical` QFE pool with interval splitting, PromQL vertical sharding, downsampling (`max_source_resolution=auto`), larger cache, longer timeout |
 | **Metadata** | `/api/v1/labels`, `/api/v1/label/*/values`, `/api/v1/series` | Operational pool with bounded default lookback (e.g. `24h` when Grafana omits `start`/`end`) |
-| **Guardrail Reject** | Unbounded `__name__=~".*"` or `span / step > max_points` | Early `400`/`429` before touching Thanos |
+| **Guardrail Reject** | Unbounded `__name__=~".*"` or `floor(span / step) + 1 > max_points` | Early `422` before touching Thanos |
 
 ### 2.3 Interplay with Thanos Query Frontend Caching & Sharding
 

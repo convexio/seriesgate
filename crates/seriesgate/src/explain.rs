@@ -1,12 +1,11 @@
 //! Dry-run `seriesgate explain` evaluator for policy debugging and routing verification.
 
 use serde::Serialize;
-use seriesgate_core::{CallerClass, Config, EndpointKind, QueryContext, classify_route};
-use seriesgate_promql::{EnforceOptions, analyze_promql, enforce_promql};
+use seriesgate_core::{CallerClass, Config, EndpointKind};
+use seriesgate_promql::{Dispatch, QueryInput, plan_query};
 
-use crate::api::extract_policy_tenants;
 use crate::params::{now_unix_ms, parse_prom_duration_ms, parse_prom_timestamp_ms};
-use crate::split::{SplitPlan, plan_range_split};
+use crate::split::SplitPlan;
 
 /// Inputs to `seriesgate explain`.
 #[derive(Debug, Clone)]
@@ -54,66 +53,43 @@ pub fn explain_query(cfg: &Config, req: &ExplainRequest) -> Result<ExplainReport
         Some(raw) => parse_prom_timestamp_ms(raw)?,
         None => now_unix_ms(),
     };
-    let q_end_ms = match &req.end {
-        Some(raw) => parse_prom_timestamp_ms(raw)?,
-        None => now_ms,
-    };
-    let q_start_ms = match &req.start {
-        Some(raw) => parse_prom_timestamp_ms(raw)?,
-        None => q_end_ms,
-    };
-    let lookback_ms = match &req.lookback_delta {
-        Some(raw) => parse_prom_duration_ms(raw)? as i64,
-        None => 300_000,
-    };
-
-    let step_ms = if let Some(step_raw) = &req.step {
-        let ms = parse_prom_duration_ms(step_raw)?;
-        if ms == 0 {
-            return Err("step must be greater than zero".to_owned());
-        }
-        ms
-    } else {
-        0
-    };
-
     let access = match req.caller {
         CallerClass::Interactive => cfg.resolve_access_for_groups(&req.groups).map_err(|err| err.to_string())?,
-        CallerClass::Alerting => match &req.folder {
-            Some(folder) => cfg.resolve_access_for_folder(folder).map_err(|err| err.to_string())?,
-            None => {
-                return Err("alerting explain requires --folder <X-Rule-Folder>".to_owned());
-            }
-        },
+        CallerClass::Alerting => {
+            cfg.resolve_alert_access(req.folder.as_deref()).map_err(|err| err.to_string())?.ok_or("alerting explain requires --folder <X-Rule-Folder>")?
+        }
     };
-
-    let window = analyze_promql(&req.query, q_start_ms, q_end_ms, lookback_ms).map_err(|err| err.to_string())?;
-    let opts = EnforceOptions { allow_or_rewrite: cfg.guardrails.allow_or_rewrite, max_or_clauses: cfg.guardrails.max_or_clauses };
-
-    let (rewritten_query, short_circuit_empty, rbac_error) = match enforce_promql(&req.query, &access.dnf, opts) {
-        Ok(res) => (Some(res.query), res.short_circuit_empty, None),
-        Err(err) => (None, false, Some(err.to_string())),
-    };
-
-    let ctx = QueryContext {
+    let input = QueryInput {
         caller: req.caller,
         endpoint: req.endpoint,
         now_ms,
-        effective_min_ms: window.min_time_ms,
-        effective_max_ms: window.max_time_ms,
-        tenants: extract_policy_tenants(&access.dnf),
+        start_ms: req.start.as_deref().map(parse_prom_timestamp_ms).transpose()?,
+        end_ms: req.end.as_deref().map(parse_prom_timestamp_ms).transpose()?,
+        step_ms: req.step.as_deref().map(parse_prom_duration_ms).transpose()?,
+        lookback_ms: req.lookback_delta.as_deref().map(parse_prom_duration_ms).transpose()?.map(|v| v as i64),
     };
-
-    let split_plan = plan_range_split(cfg, req.caller, req.endpoint, q_start_ms, q_end_ms, step_ms, now_ms, &window);
-
-    let (matched_route, chosen_pool, chosen_pool_url, route_error) = match classify_route(cfg, &ctx) {
-        Ok(rule) => {
-            let url = cfg.pools.get(&rule.pool).map(|p| p.url.clone());
-            (Some(rule.name.clone()), Some(rule.pool.clone()), url, None)
+    let plan = plan_query(cfg, &access, &req.query, input).map_err(|err| err.to_string())?;
+    let ctx = plan.context;
+    let window = plan.window;
+    let rewritten_query = plan.rewritten_query;
+    let mut matched_route = None;
+    let mut chosen_pool = None;
+    let mut chosen_pool_url = None;
+    let mut split_plan = None;
+    let mut route_error = None;
+    let mut rbac_error = None;
+    let mut short_circuit_empty = false;
+    match plan.dispatch {
+        Dispatch::Single(rule) => {
+            matched_route = Some(rule.name.clone());
+            chosen_pool = Some(rule.pool.clone());
+            chosen_pool_url = cfg.pools.get(&rule.pool).map(|p| p.url.clone());
         }
-        Err(err) => (None, None, None, Some(err.to_string())),
-    };
-
+        Dispatch::Empty => short_circuit_empty = true,
+        Dispatch::Rejected(err) => rbac_error = Some(err.to_string()),
+        Dispatch::Split(plan) => split_plan = Some(plan),
+        Dispatch::NoRoute(err) => route_error = Some(err.to_string()),
+    }
     Ok(ExplainReport {
         caller: req.caller,
         matched_policies: access.matched_policy_names,

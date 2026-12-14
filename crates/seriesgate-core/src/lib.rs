@@ -18,7 +18,7 @@ pub use config::{
 pub use dnf::{ConjunctiveClause, DnfPolicy, PruneOutcome};
 pub use duration::{DurationError, PromDuration};
 pub use matcher::{CompiledMatcher, LabelMatcher, MatchOp, MatcherError};
-pub use routing::{CallerClass, EndpointKind, QueryContext, RouteError, classify_route};
+pub use routing::{CallerClass, EndpointKind, QueryContext, RouteError, classify_route, extract_policy_tenants, route_mismatch};
 pub use secrets::resolve_secret_value;
 
 #[cfg(test)]

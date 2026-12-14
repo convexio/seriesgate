@@ -4,78 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(test)]
 use seriesgate_core::{CallerClass, Config, EndpointKind};
+#[cfg(test)]
 use seriesgate_promql::EffectiveWindow;
-
-/// Concrete step-aligned cold/hot split plan for a single `/api/v1/query_range` request.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SplitPlan {
-    pub cold_pool: String,
-    pub cold_start_ms: i64,
-    pub cold_end_ms: i64,
-    pub hot_pool: String,
-    pub hot_start_ms: i64,
-    pub hot_end_ms: i64,
-    pub step_ms: u64,
-}
-
-/// Decide whether a `/api/v1/query_range` request should be split across `cold_pool` and `hot_pool`.
-///
-/// Safety invariants:
-/// - Only splits interactive `query_range` queries (`FromAlert` stays pinned to alerting SLO pool).
-/// - Never splits if `window.max_range_ms` exceeds `boundary_age` (hot pool wouldn't hold full lookback).
-/// - Snaps the split point to the exact `[start + k * step]` evaluation grid so neither tier
-///   duplicates nor skips any grid timestamp.
-pub fn plan_range_split(
-    cfg: &Config,
-    caller: CallerClass,
-    endpoint: EndpointKind,
-    q_start_ms: i64,
-    q_end_ms: i64,
-    step_ms: u64,
-    now_ms: i64,
-    window: &EffectiveWindow,
-) -> Option<SplitPlan> {
-    let split = cfg.split.as_ref()?;
-    if !split.enabled || caller != CallerClass::Interactive || endpoint != EndpointKind::QueryRange || step_ms == 0 {
-        return None;
-    }
-    let span_ms = q_end_ms.checked_sub(q_start_ms)?;
-    if span_ms < split.min_split_span.as_millis() as i64 {
-        return None;
-    }
-    let boundary_age_ms = split.boundary_age.as_millis();
-    // Ensure the hot tier has enough retention before the split boundary to evaluate the query's range vectors.
-    if window.max_range_ms >= boundary_age_ms {
-        return None;
-    }
-    // Leave margin of `max_range_ms` inside the hot tier so `rate(...[R])` at `hot_start_ms` has full data.
-    let effective_boundary_age_ms = boundary_age_ms.saturating_sub(window.max_range_ms);
-    let boundary_ms = now_ms.saturating_sub(effective_boundary_age_ms as i64);
-
-    if q_start_ms >= boundary_ms || q_end_ms <= boundary_ms {
-        return None;
-    }
-
-    let delta_ms = (boundary_ms - q_start_ms) as u64;
-    let hot_step_idx = delta_ms.div_ceil(step_ms);
-    let hot_start_ms = q_start_ms.checked_add((hot_step_idx.checked_mul(step_ms)?) as i64)?;
-    let cold_end_ms = hot_start_ms.checked_sub(step_ms as i64)?;
-
-    if cold_end_ms < q_start_ms || hot_start_ms > q_end_ms {
-        return None;
-    }
-
-    Some(SplitPlan {
-        cold_pool: split.cold_pool.clone(),
-        cold_start_ms: q_start_ms,
-        cold_end_ms,
-        hot_pool: split.hot_pool.clone(),
-        hot_start_ms,
-        hot_end_ms: q_end_ms,
-        step_ms,
-    })
-}
+pub use seriesgate_promql::{SplitPlan, plan_range_split};
 
 /// Format a millisecond timestamp as a Prometheus query parameter (seconds with optional fractional ms).
 pub fn format_prom_ts_ms(ms: i64) -> String {
