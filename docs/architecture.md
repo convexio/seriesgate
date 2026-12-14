@@ -66,7 +66,19 @@ Seriesgate parses every PromQL expression with `promql-parser` and walks the AST
 
 ### 2.2 Pool Classification Rules
 
-Ordered routing rules match on caller class, effective recency/span, target tenant/criticality, endpoint type, and query cost heuristics:
+The HTTP proxy and `seriesgate explain` call `seriesgate_promql::plan_query` after
+access resolution. Range requests require start, end and a positive step. A
+missing alert folder requires explicit `allow_unscoped`. A denied or locally
+empty result has no upstream. An eligible interactive range split takes
+precedence over ordinary routes and has two grid-aligned targets.
+
+Otherwise the first matching rule wins. Predicates cover caller, endpoint,
+effective age and span, and tenant hints. A tenant filter requires at least
+one hint and every hint must match a pattern. Hints derive from equality
+values and pipe-separated regex fragments on `tenant` or `tenant_id`.
+Selector enforcement uses the full policy independently. The core exposes
+the first failed predicate for each rule and the enforced pool parameters.
+Metadata and filtered response handlers retain their endpoint-specific logic.
 
 | Class | Predicate Example | Target Pool & Parameters |
 |---|---|---|
@@ -74,7 +86,7 @@ Ordered routing rules match on caller class, effective recency/span, target tena
 | **Operational** | `effective_min_time >= now - 9d` and `effective_span <= 24h` | `operational` QFE/Query connected only to Thanos Receive ingesters; `max_source_resolution=0s`, short timeout (`15s`), zero Store Gateway / S3 blast radius |
 | **Analytical** | `effective_min_time < now - 9d` or `effective_span > 24h` | `analytical` QFE pool with interval splitting, PromQL vertical sharding, downsampling (`max_source_resolution=auto`), larger cache, longer timeout |
 | **Metadata** | `/api/v1/labels`, `/api/v1/label/*/values`, `/api/v1/series` | Operational pool with bounded default lookback (e.g. `24h` when Grafana omits `start`/`end`) |
-| **Guardrail Reject** | Unbounded `__name__=~".*"` or `span / step > max_points` | Early `400`/`429` before touching Thanos |
+| **Guardrail Reject** | Unbounded `__name__=~".*"` or `floor(span / step) + 1 > max_points` | Early `422` before touching Thanos |
 
 ### 2.3 Interplay with Thanos Query Frontend Caching & Sharding
 
@@ -170,6 +182,10 @@ Seriesgate has zero hard dependency on any external control plane:
 - **Remote-managed mode (open pull + heartbeat protocol):**
   - `GET <control_plane>/config` (`If-None-Match` / artifact SHA-256) polled every `15s–30s` with bearer token and/or mTLS authentication.
   - Fetched configuration is parsed and validated in memory by `seriesgate-core`; only valid configurations swap atomically into the live `Arc<RuntimeConfig>`.
+  - A conditional 304 or an identical body confirms the applied revision.
+    When the server rolls back to that revision, the next heartbeat reports
+    matching desired and applied hashes and clears the reload error. TOML
+    diagnostics report a byte offset without quoting credentials.
   - Invalid configs keep the last known good configuration active and report `reload_failed` with diagnostics; control-plane outages preserve cached configuration indefinitely.
   - `POST <control_plane>/heartbeat` reports `applied_hash`, reload status, upstream pool health, directory/IdP cache health, and bounded routed/denied/backfeed counters for rollout guardrails.
   - Secrets (LDAP bind passwords, OIDC client secrets, upstream credentials) are resolved by reference at delivery time rather than committed to Git or ConfigMaps.

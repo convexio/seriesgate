@@ -2253,7 +2253,6 @@ dependencies = [
  "proptest",
  "regex",
  "serde",
- "serde_json",
  "sha2",
  "thiserror",
  "toml",
@@ -2288,6 +2287,7 @@ name = "seriesgate-promql"
 version = "0.5.0"
 dependencies = [
  "promql-parser",
+ "serde",
  "seriesgate-core",
  "thiserror",
 ]

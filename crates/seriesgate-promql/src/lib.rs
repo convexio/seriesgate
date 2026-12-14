@@ -1,6 +1,8 @@
 //! PromQL AST effective time-range analysis and DNF LBAC enforcement.
 
 pub mod matchers;
+mod plan;
+pub use plan::{Dispatch, PlanError, QueryInput, QueryPlan, SplitPlan, plan_query, plan_range_split};
 pub mod rewrite;
 pub mod window;
 

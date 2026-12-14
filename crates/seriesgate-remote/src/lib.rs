@@ -165,6 +165,23 @@ pool = "does_not_exist"
             assert_eq!(hbs[0].1.counters.requests_total, 42);
         }
 
+        // Restoring the applied revision answers 304 against its retained ETag.
+        *cp.body.lock().unwrap() = VALID_CFG.to_owned();
+        assert_eq!(client.poll_once(|_| panic!("rollback to active revision must not reapply")).await, PollOutcome::NotModified);
+        client.send_heartbeat(1, 0, HeartbeatCounters::default()).await.unwrap();
+        {
+            let hbs = cp.heartbeats.lock().unwrap();
+            let recovered = &hbs[1].1;
+            assert_eq!(recovered.status, RemoteStatus::Healthy);
+            assert_eq!(recovered.applied_hash.as_deref(), Some(first_sha.as_str()));
+            assert_eq!(recovered.desired_hash, recovered.applied_hash);
+            assert!(recovered.last_error.is_none());
+        }
+
+        *cp.body.lock().unwrap() = "[remote]\nbearer_token = \"private-marker".to_owned();
+        let PollOutcome::ValidationFailed { error, .. } = client.poll_once(|_| panic!("invalid TOML")).await else { panic!("expected rejection") };
+        assert!(!error.contains("private-marker"));
+
         // 5. Restart recovery loads last-good config from disk cache cleanly
         let restarted = RemoteClient::new(remote_cfg, "0.2.0").unwrap();
         let (cached_sha, cached_cfg) = restarted.load_cached_startup().await.expect("disk cache should recover");

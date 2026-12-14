@@ -6,7 +6,6 @@ pub mod filtered;
 pub mod metadata;
 pub mod query;
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -16,7 +15,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header}
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::json;
-use seriesgate_core::{CallerClass, DnfPolicy, EndpointKind, MatchOp, PoolConfig, ResolvedAccess, RouteRule};
+use seriesgate_core::{CallerClass, EndpointKind, PoolConfig, ResolvedAccess, RouteRule};
 use seriesgate_identity::{CallerIdentity, CallerKind, IdentityError, PeerIdentity};
 use tracing::info;
 
@@ -111,11 +110,11 @@ pub async fn authenticate_and_resolve(
             Ok(AuthorizedCaller { identity, caller_class: CallerClass::Interactive, access, trace })
         }
         CallerKind::Alerting { rule_folder, .. } => {
-            let access = if let Some(folder) = rule_folder {
-                runtime.config.resolve_access_for_folder(folder).map_err(|err| prom_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", err.to_string()))?
-            } else if runtime.config.auth.alerting.allow_unscoped {
-                ResolvedAccess { matched_policy_names: vec!["<alerting-unscoped>".to_owned()], dnf: DnfPolicy::unrestricted(), admin_endpoints: false }
-            } else {
+            let Some(access) = runtime
+                .config
+                .resolve_alert_access(rule_folder.as_deref())
+                .map_err(|err| prom_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", err.to_string()))?
+            else {
                 state.metrics.inc_rbac("deny");
                 return Err(prom_error(
                     StatusCode::FORBIDDEN,
@@ -133,30 +132,7 @@ pub async fn authenticate_and_resolve(
     }
 }
 
-/// Extract deterministic tenant values from a caller's DNF policy for `tenant_regexes` routing.
-pub fn extract_policy_tenants(dnf: &DnfPolicy) -> Vec<String> {
-    let mut tenants = BTreeSet::new();
-    for clause in dnf.clauses() {
-        for m in clause.matchers() {
-            if matches!(m.name.as_str(), "tenant_id" | "tenant") {
-                match m.op {
-                    MatchOp::Eq => {
-                        tenants.insert(m.value.clone());
-                    }
-                    MatchOp::Re => {
-                        for part in m.value.split('|') {
-                            if !part.is_empty() {
-                                tenants.insert(part.to_owned());
-                            }
-                        }
-                    }
-                    MatchOp::Neq | MatchOp::Nre => {}
-                }
-            }
-        }
-    }
-    tenants.into_iter().collect()
-}
+pub use seriesgate_core::extract_policy_tenants;
 
 /// Sanitize client query/form parameters and apply upstream Thanos pool overrides.
 pub fn apply_pool_param_hygiene(params: &mut ParamMap, pool: &PoolConfig, endpoint: EndpointKind) {
@@ -166,23 +142,7 @@ pub fn apply_pool_param_hygiene(params: &mut ParamMap, pool: &PoolConfig, endpoi
         params.remove_matching(|k| matches!(k, "replicaLabels[]" | "replicaLabels"));
     }
 
-    let is_query_endpoint = matches!(endpoint, EndpointKind::Query | EndpointKind::QueryRange | EndpointKind::QueryExemplars);
-    let is_thanos_param_endpoint = is_query_endpoint || matches!(endpoint, EndpointKind::Series | EndpointKind::Labels | EndpointKind::LabelValues);
-
-    if is_thanos_param_endpoint {
-        if let Some(res) = &pool.max_source_resolution {
-            params.set_single("max_source_resolution", res.clone());
-        }
-        if let Some(partial) = pool.partial_response {
-            params.set_single("partial_response", partial.to_string());
-        }
-        if pool.enforce_dedup {
-            params.set_single("dedup", "true".to_owned());
-        }
-    }
-    if is_query_endpoint && let Some(engine) = &pool.engine {
-        params.set_single("engine", engine.clone());
-    }
+    pool.for_each_override(endpoint, |key, value| params.set_single(key, value));
 }
 
 /// Raw upstream response returned by [`send_to_pool`].

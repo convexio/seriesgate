@@ -499,7 +499,8 @@ async fn metadata_series_injects_default_lookback_and_metrics_endpoints_work() {
 async fn splits_cross_tier_query_range_and_stitches_matrix_responses() {
     let captured = Arc::new(Mutex::new(Vec::new()));
     let now_s = now_unix_ms() / 1000;
-    let start_s = now_s - 48 * 3600;
+    // Keep the retention boundary off the evaluation grid despite wall-clock jitter.
+    let start_s = now_s - 48 * 3600 - 60;
     let end_s = now_s;
 
     let ops_captured = Arc::clone(&captured);
@@ -611,6 +612,25 @@ allow = [{{ env = "prod", app = "billing" }}]
     );
 
     let cfg = Config::from_toml_str(&toml).unwrap();
+    let report = explain_query(
+        &cfg,
+        &ExplainRequest {
+            caller: CallerClass::Interactive,
+            groups: vec!["billing-ops".into()],
+            folder: None,
+            endpoint: EndpointKind::QueryRange,
+            query: "up".into(),
+            start: Some(start_s.to_string()),
+            end: Some(end_s.to_string()),
+            step: Some("3600".into()),
+            lookback_delta: None,
+            now: Some(now_s.to_string()),
+        },
+    )
+    .unwrap();
+    assert!(report.chosen_pool.is_none() && report.matched_route.is_none());
+    let split = report.split_plan.unwrap();
+    assert_eq!(split.cold_end_ms + split.step_ms as i64, split.hot_start_ms);
     let resolver = StaticGroupResolver::new(BTreeMap::from([("alice".to_owned(), vec!["billing-ops".to_owned()])]));
     let runtime = RuntimeState::from_config_with_resolver(cfg, Arc::new(resolver)).unwrap();
     let state = Arc::new(AppState::new(runtime, None));
@@ -637,6 +657,11 @@ allow = [{{ env = "prod", app = "billing" }}]
     {
         let log = captured.lock().unwrap();
         assert_eq!(log.len(), 2);
+        for (pool, key, ms) in [(&split.cold_pool, "end", split.cold_end_ms), (&split.hot_pool, "start", split.hot_start_ms)] {
+            let captured = log.iter().find(|r| r.pool == *pool).unwrap();
+            assert!(captured.query.contains(&format!("{key}={}", ms / 1000)));
+            assert_eq!(captured.thanos_tenant.as_ref(), Some(&report.thanos_tenant_hash));
+        }
         assert!(log.iter().any(|r| r.pool == "operational" && r.query.contains("app%3D%22billing%22")));
         assert!(log.iter().any(|r| r.pool == "analytical" && r.query.contains("app%3D%22billing%22")));
     }
