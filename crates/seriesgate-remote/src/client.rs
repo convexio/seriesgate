@@ -149,11 +149,17 @@ impl RemoteClient {
 
         let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
         if status == StatusCode::NOT_MODIFIED {
-            let mut guard = self.state.write().await;
-            if guard.status == RemoteStatus::Degraded {
-                guard.status = RemoteStatus::Healthy;
-                guard.last_error = None;
+            // The retained ETag belongs to the applied revision. A rollback to that
+            // revision can therefore acknowledge recovery without a response body.
+            if etag.is_none() || applied_hash.is_none() {
+                let error = "unexpected 304 without an applied revision".to_owned();
+                self.record_fetch_error(error.clone()).await;
+                return PollOutcome::FetchFailed { error };
             }
+            let mut guard = self.state.write().await;
+            guard.desired_hash = applied_hash;
+            guard.status = RemoteStatus::Healthy;
+            guard.last_error = None;
             return PollOutcome::NotModified;
         }
         if !status.is_success() {
@@ -176,6 +182,7 @@ impl RemoteClient {
         let sha = sha256_hex(body.as_bytes());
         if applied_hash.as_deref() == Some(sha.as_str()) {
             let mut guard = self.state.write().await;
+            guard.desired_hash = Some(sha.clone());
             guard.etag = resp_etag.or(Some(sha));
             if guard.status != RemoteStatus::Healthy {
                 guard.status = RemoteStatus::Healthy;
@@ -187,7 +194,15 @@ impl RemoteClient {
         let mut parsed = match Config::from_toml_str(&body) {
             Ok(c) => c,
             Err(err) => {
-                let msg = err.to_string();
+                // TOML parser errors can quote the offending line, including credentials.
+                let msg = match err {
+                    seriesgate_core::ConfigError::ParseToml(error) => {
+                        let offset = error.span().map_or(0, |span| span.start);
+                        format!("invalid remote TOML near byte {offset}")
+                    }
+                    seriesgate_core::ConfigError::Matcher(_) => "invalid remote label matcher".to_owned(),
+                    seriesgate_core::ConfigError::Validation(_) => "remote configuration failed validation".to_owned(),
+                };
                 self.record_validation_error(sha.clone(), msg.clone()).await;
                 return PollOutcome::ValidationFailed { sha256: sha, error: msg };
             }

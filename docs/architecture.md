@@ -182,6 +182,10 @@ Seriesgate has zero hard dependency on any external control plane:
 - **Remote-managed mode (open pull + heartbeat protocol):**
   - `GET <control_plane>/config` (`If-None-Match` / artifact SHA-256) polled every `15s–30s` with bearer token and/or mTLS authentication.
   - Fetched configuration is parsed and validated in memory by `seriesgate-core`; only valid configurations swap atomically into the live `Arc<RuntimeConfig>`.
+  - A conditional 304 or an identical body confirms the applied revision.
+    When the server rolls back to that revision, the next heartbeat reports
+    matching desired and applied hashes and clears the reload error. TOML
+    diagnostics report a byte offset without quoting credentials.
   - Invalid configs keep the last known good configuration active and report `reload_failed` with diagnostics; control-plane outages preserve cached configuration indefinitely.
   - `POST <control_plane>/heartbeat` reports `applied_hash`, reload status, upstream pool health, directory/IdP cache health, and bounded routed/denied/backfeed counters for rollout guardrails.
   - Secrets (LDAP bind passwords, OIDC client secrets, upstream credentials) are resolved by reference at delivery time rather than committed to Git or ConfigMaps.
