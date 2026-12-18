@@ -358,6 +358,67 @@ async fn serve_async(
                 }
             });
         }
+
+        // Adaptive Metrics usage & supply delta flush loop (periodic + immediate on quarantine hit / firing alert).
+        if client.usage_url().is_some() {
+            let usage_client = Arc::clone(&client);
+            let usage_state = Arc::clone(&state);
+            let urgent = usage_state.usage.urgent_notifier();
+            tokio::spawn(async move {
+                loop {
+                    let flush_ms = {
+                        let rt = usage_state.runtime();
+                        if rt.config.usage.enabled || rt.config.aggregator.enabled { rt.config.usage.flush_interval.as_millis().max(1_000) } else { 2_000 }
+                    };
+                    tokio::select! {
+                        () = tokio::time::sleep(std::time::Duration::from_millis(flush_ms)) => {}
+                        () = urgent.notified() => {
+                            // Brief coalesce window to batch closely spaced quarantine hits.
+                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        }
+                    }
+                    let enabled = {
+                        let rt = usage_state.runtime();
+                        rt.config.usage.enabled || rt.config.aggregator.enabled
+                    };
+                    if !enabled {
+                        continue;
+                    }
+                    let supply = usage_state.aggregator().map(|eng| eng.drain_supply_deltas("default")).unwrap_or_default();
+                    let payload = usage_state.usage.drain_payload(usage_state.instance_id(), env!("CARGO_PKG_VERSION"), supply);
+                    if payload.demand.is_empty() && payload.supply.is_empty() && payload.regexes.is_empty() && payload.alert_triggers.is_empty() {
+                        continue;
+                    }
+                    match usage_client.send_usage(payload).await {
+                        Ok(()) => usage_state.metrics.inc_remote_usage_flush("ok"),
+                        Err(err) => {
+                            usage_state.metrics.inc_remote_usage_flush("error");
+                            warn!(error = %err, "remote adaptive usage delta flush failed");
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    // Background periodic flush loop for the lightweight Rust adaptive aggregator (`[aggregator]`).
+    {
+        let agg_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                let flush_ms = {
+                    let rt = agg_state.runtime();
+                    if rt.config.aggregator.enabled { rt.config.aggregator.flush_interval.as_millis().max(1_000) } else { 2_000 }
+                };
+                tokio::time::sleep(std::time::Duration::from_millis(flush_ms)).await;
+                if let Some(engine) = agg_state.aggregator() {
+                    match engine.flush_once().await {
+                        Ok(outcome) => agg_state.metrics.inc_aggregator_flushed(outcome.series_emitted),
+                        Err(err) => warn!(error = %err, "adaptive aggregator flush failed"),
+                    }
+                }
+            }
+        });
     }
 
     let (tls_reload_tx, _) = broadcast::channel::<()>(16);

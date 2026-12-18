@@ -1,0 +1,27 @@
+[package]
+name = "seriesgate-aggregate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bytes.workspace = true
+http.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+secrecy.workspace = true
+seriesgate-backfeed.workspace = true
+seriesgate-core.workspace = true
+seriesgate-identity.workspace = true
+seriesgate-remote.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+prost.workspace = true
+tokio.workspace = true

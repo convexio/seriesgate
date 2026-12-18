@@ -55,6 +55,9 @@ impl Config {
         for tok in &mut self.backfeed.bearer_tokens {
             *tok = resolve_secret_value(tok)?;
         }
+        for tok in &mut self.aggregator.bearer_tokens {
+            *tok = resolve_secret_value(tok)?;
+        }
         if let Some(remote) = &mut self.remote
             && let Some(tok) = &mut remote.bearer_token
         {

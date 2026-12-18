@@ -11,9 +11,10 @@ pub mod routing;
 pub mod secrets;
 
 pub use config::{
-    AccessPolicy, AlertingAuthConfig, AuthConfig, AuthMode, BackfeedConfig, BackfeedDedupMode, BackfeedRoute, Config, ConfigError,
-    DEFAULT_TLS_RELOAD_INTERVAL_SECS, GuardrailsConfig, LdapConfig, LdapSchema, OidcConfig, PoolConfig, RemoteConfig, ResolvedAccess, RoutePredicate,
-    RouteRule, ServerTlsConfig, SplitConfig, StoreFilterConfig, TrustedHeaderConfig, UpstreamTlsConfig,
+    AccessPolicy, AggregateAction, AggregateRule, AggregationOp, AggregatorConfig, AlertingAuthConfig, AuthConfig, AuthMode, BackfeedConfig, BackfeedDedupMode,
+    BackfeedRoute, Config, ConfigError, DEFAULT_TLS_RELOAD_INTERVAL_SECS, GuardrailsConfig, LdapConfig, LdapSchema, MetricType, OidcConfig, PoolConfig,
+    RemoteConfig, ResolvedAccess, RoutePredicate, RouteRule, ServerTlsConfig, SplitConfig, StoreFilterConfig, TrustedHeaderConfig, UpstreamTlsConfig,
+    UsageConfig,
 };
 pub use dnf::{ConjunctiveClause, DnfPolicy, PruneOutcome};
 pub use duration::{DurationError, PromDuration};

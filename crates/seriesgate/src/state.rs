@@ -3,17 +3,19 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use arc_swap::{ArcSwap, Guard};
+use seriesgate_aggregate::AggregateEngine;
 use seriesgate_backfeed::BackfeedBridge;
 use seriesgate_core::Config;
 use seriesgate_identity::tls::build_reqwest_client;
 use seriesgate_identity::{CallerVerifier, GroupResolver, LdapGroupResolver, NoopGroupResolver};
 
 use crate::metrics::Metrics;
+use crate::usage::UsageTracker;
 
-/// Immutable runtime snapshot swapped atomically on SIGHUP config reload.
+/// Immutable runtime snapshot swapped atomically on SIGHUP or remote config reload.
 pub struct RuntimeState {
     pub config: Config,
     pub verifier: CallerVerifier,
@@ -60,13 +62,40 @@ impl RuntimeState {
 pub struct AppState {
     runtime: ArcSwap<RuntimeState>,
     pub metrics: Arc<Metrics>,
+    pub usage: Arc<UsageTracker>,
+    aggregator: RwLock<Option<Arc<AggregateEngine>>>,
+    instance_id: String,
     config_path: Option<PathBuf>,
 }
 
 impl AppState {
     /// Create a new [`AppState`] backed by an optional on-disk config path for SIGHUP reload.
     pub fn new(initial: RuntimeState, config_path: Option<PathBuf>) -> Self {
-        Self { runtime: ArcSwap::from_pointee(initial), metrics: Arc::new(Metrics::new()), config_path }
+        let instance_id = initial
+            .config
+            .remote
+            .as_ref()
+            .and_then(|r| r.instance_id.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| "seriesgate-0".to_owned());
+        let agg = if initial.config.aggregator.enabled {
+            AggregateEngine::new(initial.config.aggregator.clone(), instance_id.clone()).ok().map(Arc::new)
+        } else {
+            None
+        };
+        Self {
+            runtime: ArcSwap::from_pointee(initial),
+            metrics: Arc::new(Metrics::new()),
+            usage: Arc::new(UsageTracker::new()),
+            aggregator: RwLock::new(agg),
+            instance_id,
+            config_path,
+        }
+    }
+
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
     }
 
     /// Load a snapshot of the active [`RuntimeState`] lock-free.
@@ -74,9 +103,32 @@ impl AppState {
         self.runtime.load()
     }
 
-    /// Atomically replace the active [`RuntimeState`].
+    /// Return the active [`AggregateEngine`] when `[aggregator].enabled = true`.
+    pub fn aggregator(&self) -> Option<Arc<AggregateEngine>> {
+        self.aggregator.read().expect("aggregator lock poisoned").clone()
+    }
+
+    /// Atomically replace the active [`RuntimeState`] and hot-reload [`AggregateEngine`] in place
+    /// so cumulative counter accumulators are preserved across config updates.
     pub fn swap_runtime(&self, next: RuntimeState) {
+        let agg_cfg = next.config.aggregator.clone();
+        {
+            let mut guard = self.aggregator.write().expect("aggregator lock poisoned");
+            if agg_cfg.enabled {
+                if let Some(existing) = guard.as_ref() {
+                    if let Err(err) = existing.update_config(agg_cfg) {
+                        tracing::warn!(error = %err, "failed to update aggregator config in place");
+                    }
+                } else if let Ok(engine) = AggregateEngine::new(agg_cfg, self.instance_id.clone()) {
+                    *guard = Some(Arc::new(engine));
+                }
+            } else {
+                *guard = None;
+            }
+        }
         self.runtime.store(Arc::new(next));
+        // Wake usage flush loop so updated `usage.flush_interval` / `enabled` takes effect immediately.
+        self.usage.urgent_notifier().notify_one();
     }
 
     /// Reload configuration from disk, preserving the last-known-good state on any error.

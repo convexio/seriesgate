@@ -1,0 +1,66 @@
+services:
+  openldap:
+    image: docker.io/osixia/openldap:1.5.0
+    ports:
+      - "127.0.0.1:23890:389"
+    environment:
+      LDAP_ORGANISATION: "Example Org"
+      LDAP_DOMAIN: "example.org"
+      LDAP_ADMIN_PASSWORD: "e2e-ldap-admin-password"
+      LDAP_TLS: "false"
+    volumes:
+      - ../e2e/ldif/seed.ldif:/container/service/slapd/assets/config/bootstrap/ldif/custom/50-seed.ldif:ro
+    command: ["--copy-service"]
+
+  thanos-receive:
+    image: quay.io/thanos/thanos:v0.39.2
+    network_mode: host
+    command:
+      - receive
+      - --tsdb.path=/tmp/thanos-receive-adaptive
+      - --grpc-address=127.0.0.1:21901
+      - --http-address=127.0.0.1:21902
+      - --remote-write.address=127.0.0.1:29291
+      - --receive.local-endpoint=127.0.0.1:21901
+      - --receive.tenant-header=X-Scope-OrgID
+      - --label=receive_replica="0"
+
+  thanos-query:
+    image: quay.io/thanos/thanos:v0.39.2
+    network_mode: host
+    depends_on:
+      - thanos-receive
+    command:
+      - query
+      - --http-address=127.0.0.1:29090
+      - --grpc-address=127.0.0.1:21903
+      - --query.replica-label=receive_replica
+      - --query.replica-label=rule_replica
+      - --endpoint=127.0.0.1:21901
+
+  thanos-qfe:
+    image: quay.io/thanos/thanos:v0.39.2
+    network_mode: host
+    depends_on:
+      - thanos-query
+    command:
+      - query-frontend
+      - --http-address=127.0.0.1:29091
+      - --query-frontend.downstream-url=http://127.0.0.1:29090
+
+  grafana:
+    image: ${GRAFANA_IMAGE:-docker.io/grafana/grafana:13.3.3}
+    network_mode: host
+    depends_on:
+      - thanos-qfe
+    environment:
+      GF_SERVER_HTTP_ADDR: "127.0.0.1"
+      GF_SERVER_HTTP_PORT: "23000"
+      GF_SECURITY_ADMIN_USER: "admin"
+      GF_SECURITY_ADMIN_PASSWORD: "e2e-grafana-password"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_UNIFIED_ALERTING_ENABLED: "true"
+      GF_PATHS_DATA: "/tmp/grafana-adaptive-data"
+      GF_PATHS_LOGS: "/tmp/grafana-adaptive-logs"
+    volumes:
+      - ./grafana/datasources.yaml:/etc/grafana/provisioning/datasources/seriesgate.yaml:ro

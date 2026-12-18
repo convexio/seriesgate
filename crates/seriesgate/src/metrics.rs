@@ -60,6 +60,11 @@ pub struct BackfeedStatusLabels {
     pub status: String,
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub struct AggregatorActionLabels {
+    pub action: String,
+}
+
 /// Prometheus metrics registry for Seriesgate.
 pub struct Metrics {
     registry: Registry,
@@ -79,6 +84,10 @@ pub struct Metrics {
     pub ldap_cache_hits_total: Counter,
     pub ldap_lookup_duration_seconds: Histogram,
     pub split_queries_total: Family<ReloadLabels, Counter>,
+    pub remote_usage_flushes_total: Family<ReloadLabels, Counter>,
+    pub quarantine_hits_total: Counter,
+    pub aggregator_samples_total: Family<AggregatorActionLabels, Counter>,
+    pub aggregator_flushed_series_total: Counter,
     total_requests_atomic: AtomicU64,
     total_rbac_denied_atomic: AtomicU64,
     total_upstream_errors_atomic: AtomicU64,
@@ -141,6 +150,18 @@ impl Metrics {
         let split_queries_total = Family::<ReloadLabels, Counter>::default();
         registry.register("seriesgate_split_queries", "Cross-tier range-query split & stitch outcomes", split_queries_total.clone());
 
+        let remote_usage_flushes_total = Family::<ReloadLabels, Counter>::default();
+        registry.register("seriesgate_remote_usage_flushes", "Adaptive Metrics usage delta flush outcomes", remote_usage_flushes_total.clone());
+
+        let quarantine_hits_total = Counter::default();
+        registry.register("seriesgate_quarantine_hits", "Queries touching metrics currently marked quarantined", quarantine_hits_total.clone());
+
+        let aggregator_samples_total = Family::<AggregatorActionLabels, Counter>::default();
+        registry.register("seriesgate_aggregator_samples", "Adaptive aggregator ingest samples by disposition", aggregator_samples_total.clone());
+
+        let aggregator_flushed_series_total = Counter::default();
+        registry.register("seriesgate_aggregator_flushed_series", "Aggregated time series flushed upstream", aggregator_flushed_series_total.clone());
+
         Self {
             registry,
             requests_total,
@@ -159,6 +180,10 @@ impl Metrics {
             ldap_cache_hits_total,
             ldap_lookup_duration_seconds,
             split_queries_total,
+            remote_usage_flushes_total,
+            quarantine_hits_total,
+            aggregator_samples_total,
+            aggregator_flushed_series_total,
             total_requests_atomic: AtomicU64::new(0),
             total_rbac_denied_atomic: AtomicU64::new(0),
             total_upstream_errors_atomic: AtomicU64::new(0),
@@ -190,6 +215,40 @@ impl Metrics {
 
     pub fn inc_remote_heartbeat(&self, result: &str) {
         self.remote_heartbeats_total.get_or_create(&ReloadLabels { result: result.to_owned() }).inc();
+    }
+
+    pub fn inc_remote_usage_flush(&self, result: &str) {
+        self.remote_usage_flushes_total.get_or_create(&ReloadLabels { result: result.to_owned() }).inc();
+    }
+
+    pub fn inc_quarantine_hits(&self, n: u64) {
+        if n > 0 {
+            self.quarantine_hits_total.inc_by(n);
+        }
+    }
+
+    pub fn observe_aggregator_ingest(&self, kept: u64, dropped: u64, quarantined: u64, aggregated: u64, boosted: u64) {
+        if kept > 0 {
+            self.aggregator_samples_total.get_or_create(&AggregatorActionLabels { action: "keep".into() }).inc_by(kept);
+        }
+        if dropped > 0 {
+            self.aggregator_samples_total.get_or_create(&AggregatorActionLabels { action: "drop".into() }).inc_by(dropped);
+        }
+        if quarantined > 0 {
+            self.aggregator_samples_total.get_or_create(&AggregatorActionLabels { action: "quarantine".into() }).inc_by(quarantined);
+        }
+        if aggregated > 0 {
+            self.aggregator_samples_total.get_or_create(&AggregatorActionLabels { action: "aggregate".into() }).inc_by(aggregated);
+        }
+        if boosted > 0 {
+            self.aggregator_samples_total.get_or_create(&AggregatorActionLabels { action: "boost".into() }).inc_by(boosted);
+        }
+    }
+
+    pub fn inc_aggregator_flushed(&self, series: u64) {
+        if series > 0 {
+            self.aggregator_flushed_series_total.inc_by(series);
+        }
     }
 
     pub fn snapshot_counters(&self) -> HeartbeatCounters {
@@ -247,7 +306,21 @@ impl Default for Metrics {
 
 /// Build the dedicated self-metrics and health router (`metrics_listen`).
 pub fn metrics_router(state: Arc<AppState>) -> Router {
-    Router::new().route("/metrics", get(handle_metrics)).route("/healthz", get(handle_healthz)).route("/readyz", get(handle_readyz)).with_state(state)
+    Router::new()
+        .route("/metrics", get(handle_metrics))
+        .route("/healthz", get(handle_healthz))
+        .route("/readyz", get(handle_readyz))
+        .route("/admin/v1/usage", get(handle_admin_usage))
+        .with_state(state)
+}
+
+async fn handle_admin_usage(State(state): State<Arc<AppState>>) -> Response {
+    let supply = state.aggregator().map(|eng| eng.drain_supply_deltas("default")).unwrap_or_default();
+    let snapshot = state.usage.peek_payload(state.instance_id(), env!("CARGO_PKG_VERSION"), supply);
+    match serde_json::to_string(&snapshot) {
+        Ok(body) => (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], body).into_response(),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, format!("failed to serialize usage: {err}")).into_response(),
+    }
 }
 
 async fn handle_metrics(State(state): State<Arc<AppState>>) -> Response {

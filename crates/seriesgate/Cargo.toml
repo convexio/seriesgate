@@ -18,6 +18,7 @@ prometheus-client.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+seriesgate-aggregate.workspace = true
 seriesgate-backfeed.workspace = true
 seriesgate-core.workspace = true
 seriesgate-identity.workspace = true

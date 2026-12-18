@@ -1,6 +1,7 @@
 //! Default-deny Prometheus / Thanos HTTP proxy API router and upstream dispatcher.
 
 pub mod admin;
+pub mod aggregate;
 pub mod backfeed;
 pub mod filtered;
 pub mod metadata;
@@ -53,6 +54,7 @@ pub fn proxy_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/query_range_explain", get(admin::handle_query_range_explain).post(admin::handle_query_range_explain))
         .route("/api/v1/write", post(backfeed::handle_write))
         .route("/api/v1/push", post(backfeed::handle_push))
+        .route("/api/v1/aggregate/write", post(aggregate::handle_aggregate_write))
         .fallback(handle_default_deny)
         .with_state(state)
 }

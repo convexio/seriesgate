@@ -8,7 +8,10 @@ use thiserror::Error;
 
 pub use cache::{CachedConfig, DiskCache, sha256_hex};
 pub use client::{PollOutcome, RemoteClient};
-pub use protocol::{ARTIFACT_HEADER, HeartbeatCounters, HeartbeatPayload, INSTANCE_HEADER, RemoteStatus, derive_heartbeat_url};
+pub use protocol::{
+    ARTIFACT_HEADER, AlertTriggerDelta, HeartbeatCounters, HeartbeatPayload, INSTANCE_HEADER, MetricDemandDelta, MetricSupplyDelta, RegexUsageDelta,
+    RemoteStatus, UsagePayload, derive_heartbeat_url, derive_usage_url,
+};
 
 /// Error returned while initializing or communicating with a remote configuration server.
 #[derive(Debug, Error)]
@@ -112,6 +115,8 @@ pool = "does_not_exist"
             url: format!("http://{addr}/agent/v1/seriesgate/config"),
             heartbeat_url: None,
             disable_heartbeat: false,
+            usage_url: None,
+            disable_usage: false,
             bearer_token: Some("cp-secret-token".to_owned()),
             bearer_token_file: None,
             instance_id: Some("sg-edge-01".to_owned()),

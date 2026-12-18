@@ -30,38 +30,49 @@ impl ContentEncoding {
     }
 }
 
-/// Decompress and decode a `prompb.WriteRequest` while strictly bounding decompressed memory.
-pub fn decode_write_request(compressed: &[u8], encoding: ContentEncoding, max_body_bytes: usize) -> Result<WriteRequest, BackfeedError> {
+/// Decompress a bounded Snappy/zstd Remote Write payload into a reusable `out` buffer without decoding protobuf.
+pub fn decompress_write_request_into(compressed: &[u8], encoding: ContentEncoding, max_body_bytes: usize, out: &mut Vec<u8>) -> Result<(), BackfeedError> {
     if compressed.len() > max_body_bytes {
         return Err(BackfeedError::PayloadTooLarge { limit: max_body_bytes });
     }
-
-    let raw = match encoding {
+    out.clear();
+    match encoding {
         ContentEncoding::Snappy => {
             let expected_len = snap::raw::decompress_len(compressed).map_err(|err| BackfeedError::Decompress(err.to_string()))?;
             if expected_len > max_body_bytes {
                 return Err(BackfeedError::PayloadTooLarge { limit: max_body_bytes });
             }
-            snap::raw::Decoder::new().decompress_vec(compressed).map_err(|err| BackfeedError::Decompress(err.to_string()))?
+            out.resize(expected_len, 0);
+            let written = snap::raw::Decoder::new().decompress(compressed, out).map_err(|err| BackfeedError::Decompress(err.to_string()))?;
+            out.truncate(written);
         }
         ContentEncoding::Zstd => {
             let decoder = zstd::stream::read::Decoder::new(compressed).map_err(|err| BackfeedError::Decompress(err.to_string()))?;
             let mut limited = decoder.take((max_body_bytes as u64).saturating_add(1));
-            let mut out = Vec::new();
-            limited.read_to_end(&mut out).map_err(|err| BackfeedError::Decompress(err.to_string()))?;
+            limited.read_to_end(out).map_err(|err| BackfeedError::Decompress(err.to_string()))?;
             if out.len() > max_body_bytes {
                 return Err(BackfeedError::PayloadTooLarge { limit: max_body_bytes });
             }
-            out
         }
-    };
+    }
+    Ok(())
+}
 
+/// Decompress and decode a `prompb.WriteRequest` while strictly bounding decompressed memory.
+pub fn decode_write_request(compressed: &[u8], encoding: ContentEncoding, max_body_bytes: usize) -> Result<WriteRequest, BackfeedError> {
+    let mut raw = Vec::new();
+    decompress_write_request_into(compressed, encoding, max_body_bytes, &mut raw)?;
     WriteRequest::decode(raw.as_slice()).map_err(|err| BackfeedError::ProtobufDecode(err.to_string()))
+}
+
+/// Snappy-compress an already-encoded protobuf `WriteRequest` buffer.
+pub fn compress_snappy_bytes(proto_bytes: &[u8]) -> Result<Vec<u8>, BackfeedError> {
+    snap::raw::Encoder::new().compress_vec(proto_bytes).map_err(|err| BackfeedError::Decompress(err.to_string()))
 }
 
 /// Encode and Snappy-compress a `prompb.WriteRequest` for Thanos Receive.
 pub fn encode_snappy_write_request(req: &WriteRequest) -> Result<Vec<u8>, BackfeedError> {
     let mut proto_bytes = Vec::with_capacity(req.encoded_len());
     req.encode(&mut proto_bytes).map_err(|err| BackfeedError::ProtobufDecode(err.to_string()))?;
-    snap::raw::Encoder::new().compress_vec(&proto_bytes).map_err(|err| BackfeedError::Decompress(err.to_string()))
+    compress_snappy_bytes(&proto_bytes)
 }
