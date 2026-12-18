@@ -78,6 +78,14 @@ pub struct Config {
     #[serde(default)]
     pub backfeed: BackfeedConfig,
 
+    /// Optional query-demand metering for Adaptive Metrics (`[usage]`).
+    #[serde(default)]
+    pub usage: UsageConfig,
+
+    /// Optional lightweight Rust Prometheus Remote Write adaptive aggregation engine (`[aggregator]`).
+    #[serde(default)]
+    pub aggregator: AggregatorConfig,
+
     /// Optional remote-configuration pull and heartbeat settings (Phase 2).
     #[serde(default)]
     pub remote: Option<RemoteConfig>,
@@ -548,6 +556,12 @@ pub struct RemoteConfig {
     /// Disable periodic heartbeat reporting.
     #[serde(default)]
     pub disable_heartbeat: bool,
+    /// Optional usage POST URL (derived by replacing trailing `/config` with `/usage` when omitted).
+    #[serde(default)]
+    pub usage_url: Option<String>,
+    /// Disable periodic usage delta reporting even when `[usage].enabled = true`.
+    #[serde(default)]
+    pub disable_usage: bool,
     /// Optional inline bearer token for control-plane authentication.
     #[serde(default)]
     pub bearer_token: Option<String>,
@@ -569,6 +583,186 @@ pub struct RemoteConfig {
     pub client_cert_file: Option<String>,
     #[serde(default)]
     pub client_key_file: Option<String>,
+}
+
+/// Adaptive Metrics read-path demand metering configuration (`[usage]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageConfig {
+    /// Enable bounded in-memory PromQL demand metering.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Interval between remote usage delta flushes (default `5m`).
+    #[serde(default = "default_usage_flush_interval")]
+    pub flush_interval: PromDuration,
+    /// Hard cap on distinct exact metric names tracked per flush window.
+    #[serde(default = "default_usage_max_metrics")]
+    pub max_metrics: usize,
+    /// Hard cap on distinct `__name__` regex patterns tracked per flush window.
+    #[serde(default = "default_usage_max_regexes")]
+    pub max_regexes: usize,
+    /// Hard cap on distinct label keys tracked per metric.
+    #[serde(default = "default_usage_max_labels_per_metric")]
+    pub max_labels_per_metric: usize,
+    /// Capture non-PII Grafana `X-Dashboard-UID` / `X-Panel-Id` / `X-Rule-Uid` provenance headers.
+    #[serde(default = "default_true")]
+    pub capture_dashboard_uids: bool,
+    /// Optional pool used as read fallback when a caller queries a quarantined metric.
+    #[serde(default)]
+    pub quarantine_pool: Option<String>,
+    /// Metric names currently diverted to quarantine (pushed by control plane for hit detection & auto-boost).
+    #[serde(default)]
+    pub quarantine_metrics: Vec<String>,
+}
+
+impl Default for UsageConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            flush_interval: default_usage_flush_interval(),
+            max_metrics: default_usage_max_metrics(),
+            max_regexes: default_usage_max_regexes(),
+            max_labels_per_metric: default_usage_max_labels_per_metric(),
+            capture_dashboard_uids: true,
+            quarantine_pool: None,
+            quarantine_metrics: Vec::new(),
+        }
+    }
+}
+
+/// Disposition action for an incoming metric series in `[aggregator]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AggregateAction {
+    /// Pass raw series straight through to the primary Thanos Receive target.
+    #[default]
+    Keep,
+    /// Drop matching series immediately.
+    Drop,
+    /// Divert matching series to the quarantine Thanos Receive target (stamped with `sp_disposition="quarantine"`).
+    Quarantine,
+    /// Stateful Prometheus-native aggregation preserving only `keep_labels`.
+    Aggregate,
+}
+
+/// Prometheus metric type semantics for stateful aggregation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MetricType {
+    Counter,
+    Gauge,
+    Histogram,
+}
+
+/// Aggregation operator applied across collapsed source series.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AggregationOp {
+    Sum,
+    Min,
+    Max,
+    Count,
+    Avg,
+}
+
+/// Ordered adaptive aggregation/filtering rule (`[[aggregator.rules]]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AggregateRule {
+    pub name: String,
+    /// Anchored regex or exact metric name matched against `__name__`.
+    pub metric: String,
+    #[serde(default)]
+    pub action: AggregateAction,
+    /// Optional explicit metric type (auto-inferred from `_total`/`_bucket`/`_count`/`_sum` when omitted).
+    #[serde(default)]
+    pub metric_type: Option<MetricType>,
+    /// Label keys retained when `action = "aggregate"` (`__name__` and histogram `le` are always preserved).
+    #[serde(default)]
+    pub keep_labels: Vec<String>,
+    /// Operators emitted when `action = "aggregate"` (defaults to `["sum"]` for counters/histograms, `["avg"]` for gauges).
+    #[serde(default)]
+    pub aggregations: Vec<AggregationOp>,
+    /// Optional label matcher predicates (shorthand `=`, `!=`, `=~`, `!~`) scoping this rule.
+    #[serde(default, rename = "match")]
+    pub match_labels: BTreeMap<String, String>,
+}
+
+/// Lightweight Rust Prometheus Remote Write adaptive aggregation engine (`[aggregator]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AggregatorConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Optional dedicated HTTP listen address (e.g. `0.0.0.0:9092`). When omitted, served on the proxy at `/api/v1/aggregate/write`.
+    #[serde(default)]
+    pub listen: Option<String>,
+    /// Primary Thanos Receive / Prometheus Remote Write endpoint URL.
+    #[serde(default)]
+    pub default_receive_url: String,
+    /// Primary tenant header value (`X-Scope-OrgID` / `THANOS-TENANT`).
+    #[serde(default)]
+    pub default_tenant: String,
+    /// Tenant HTTP header name forwarded upstream (default `X-Scope-OrgID`).
+    #[serde(default = "default_tenant_header")]
+    pub tenant_header: String,
+    /// Optional separate Thanos Receive URL for quarantined series (defaults to `default_receive_url`).
+    #[serde(default)]
+    pub quarantine_receive_url: Option<String>,
+    /// Tenant header value for quarantined series (required when any rule or default_action uses `quarantine`).
+    #[serde(default)]
+    pub quarantine_tenant: Option<String>,
+    /// Replica label stamped onto aggregated output series to prevent Thanos Receive 409 collisions across HA replicas.
+    #[serde(default = "default_agg_replica_label")]
+    pub replica_label: String,
+    /// Optional explicit replica value (defaults to remote `instance_id` or `$HOSTNAME`).
+    #[serde(default)]
+    pub replica_value: Option<String>,
+    /// Flush interval for emitting aggregated series upstream (default `15s`).
+    #[serde(default = "default_agg_flush_interval")]
+    pub flush_interval: PromDuration,
+    /// Staleness window before evicting inactive source series from aggregator state (default `5m`).
+    #[serde(default = "default_agg_staleness_window")]
+    pub staleness_window: PromDuration,
+    /// Hard cap on tracked source series in memory.
+    #[serde(default = "default_agg_max_source_series")]
+    pub max_source_series: usize,
+    /// Maximum incoming remote-write body size in bytes (default 16 MiB).
+    #[serde(default = "default_max_body_bytes")]
+    pub max_body_bytes: usize,
+    /// Optional bearer tokens protecting the ingest endpoint (empty allows unauthenticated cluster-internal traffic).
+    #[serde(default)]
+    pub bearer_tokens: Vec<String>,
+    /// Fallback action when no rule matches (`keep` or `quarantine`).
+    #[serde(default)]
+    pub default_action: AggregateAction,
+    /// Ordered adaptive rules (first match wins).
+    #[serde(default)]
+    pub rules: Vec<AggregateRule>,
+    /// Metrics under temporary Auto-Boost / break-glass override: bypass quarantine, drop, and aggregation immediately.
+    #[serde(default)]
+    pub boosted_metrics: Vec<String>,
+}
+
+impl Default for AggregatorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: None,
+            default_receive_url: String::new(),
+            default_tenant: String::new(),
+            tenant_header: default_tenant_header(),
+            quarantine_receive_url: None,
+            quarantine_tenant: None,
+            replica_label: default_agg_replica_label(),
+            replica_value: None,
+            flush_interval: default_agg_flush_interval(),
+            staleness_window: default_agg_staleness_window(),
+            max_source_series: default_agg_max_source_series(),
+            max_body_bytes: default_max_body_bytes(),
+            bearer_tokens: Vec::new(),
+            default_action: AggregateAction::Keep,
+            rules: Vec::new(),
+            boosted_metrics: Vec::new(),
+        }
+    }
 }
 
 /// Resolved effective access decision for a caller.
@@ -755,11 +949,70 @@ impl Config {
             }
         }
 
+        // Validate usage metering config.
+        if self.usage.enabled {
+            if self.usage.flush_interval.is_zero() {
+                return Err(ConfigError::Validation("usage.flush_interval must be greater than zero".to_owned()));
+            }
+            if self.usage.max_metrics == 0 || self.usage.max_labels_per_metric == 0 {
+                return Err(ConfigError::Validation("usage.max_metrics and usage.max_labels_per_metric must be greater than zero".to_owned()));
+            }
+            if let Some(qp) = &self.usage.quarantine_pool
+                && !self.pools.contains_key(qp)
+            {
+                return Err(ConfigError::Validation(format!("usage.quarantine_pool references unknown pool '{qp}'")));
+            }
+        }
+
+        // Validate adaptive aggregator config.
+        if self.aggregator.enabled {
+            validate_http_url("aggregator.default_receive_url", &self.aggregator.default_receive_url)?;
+            if self.aggregator.default_tenant.trim().is_empty() {
+                return Err(ConfigError::Validation("aggregator.default_tenant must not be empty when aggregator is enabled".to_owned()));
+            }
+            if let Some(qurl) = &self.aggregator.quarantine_receive_url {
+                validate_http_url("aggregator.quarantine_receive_url", qurl)?;
+            }
+            if self.aggregator.flush_interval.is_zero() {
+                return Err(ConfigError::Validation("aggregator.flush_interval must be greater than zero".to_owned()));
+            }
+            if self.aggregator.staleness_window.is_zero() {
+                return Err(ConfigError::Validation("aggregator.staleness_window must be greater than zero".to_owned()));
+            }
+            if self.aggregator.max_source_series == 0 {
+                return Err(ConfigError::Validation("aggregator.max_source_series must be greater than zero".to_owned()));
+            }
+            let mut needs_quarantine = self.aggregator.default_action == AggregateAction::Quarantine;
+            let mut rule_names = BTreeSet::new();
+            for (idx, rule) in self.aggregator.rules.iter().enumerate() {
+                if rule.name.trim().is_empty() {
+                    return Err(ConfigError::Validation(format!("aggregator.rules[{idx}].name must not be empty")));
+                }
+                if !rule_names.insert(rule.name.as_str()) {
+                    return Err(ConfigError::Validation(format!("duplicate aggregator rule name '{}'", rule.name)));
+                }
+                if rule.metric.trim().is_empty() {
+                    return Err(ConfigError::Validation(format!("aggregator.rules[{idx}].metric must not be empty")));
+                }
+                compile_anchored_regex(&format!("aggregator.rules[{idx}].metric"), &rule.metric)?;
+                parse_matcher_map(&rule.match_labels)?;
+                if rule.action == AggregateAction::Quarantine {
+                    needs_quarantine = true;
+                }
+            }
+            if needs_quarantine && self.aggregator.quarantine_tenant.as_deref().is_none_or(|t| t.trim().is_empty()) {
+                return Err(ConfigError::Validation("aggregator.quarantine_tenant must be set when any rule or default_action uses 'quarantine'".to_owned()));
+            }
+        }
+
         // Validate optional remote config.
         if let Some(remote) = &self.remote {
             validate_http_url("remote.url", &remote.url)?;
             if let Some(hb) = &remote.heartbeat_url {
                 validate_http_url("remote.heartbeat_url", hb)?;
+            }
+            if let Some(usage_url) = &remote.usage_url {
+                validate_http_url("remote.usage_url", usage_url)?;
             }
             if remote.poll_interval.is_zero() {
                 return Err(ConfigError::Validation("remote.poll_interval must be greater than zero".to_owned()));
@@ -979,6 +1232,38 @@ fn default_tenant_header() -> String {
 
 fn default_poll_interval() -> PromDuration {
     PromDuration::from_secs(30)
+}
+
+fn default_usage_flush_interval() -> PromDuration {
+    PromDuration::from_secs(300)
+}
+
+fn default_usage_max_metrics() -> usize {
+    10_000
+}
+
+fn default_usage_max_regexes() -> usize {
+    500
+}
+
+fn default_usage_max_labels_per_metric() -> usize {
+    64
+}
+
+fn default_agg_replica_label() -> String {
+    "sp_agg_replica".to_owned()
+}
+
+fn default_agg_flush_interval() -> PromDuration {
+    PromDuration::from_secs(15)
+}
+
+fn default_agg_staleness_window() -> PromDuration {
+    PromDuration::from_secs(300)
+}
+
+fn default_agg_max_source_series() -> usize {
+    500_000
 }
 
 const fn default_true() -> bool {

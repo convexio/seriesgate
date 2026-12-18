@@ -8,13 +8,14 @@ use axum::extract::{Extension, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use seriesgate_core::{EndpointKind, RoutePredicate, RouteRule};
-use seriesgate_identity::PeerIdentity;
-use seriesgate_promql::{Dispatch, PlanError, PromqlError, QueryInput, plan_query};
+use seriesgate_identity::{CallerKind, PeerIdentity};
+use seriesgate_promql::{Dispatch, PlanError, PromqlError, QueryInput, extract_query_demand, plan_query};
 
 use crate::api::{authenticate_and_resolve, empty_array_response, empty_query_response, endpoint_label, prom_error, send_to_pool, upstream_to_response};
 use crate::params::{ParamMap, now_unix_ms, parse_prom_duration_ms, parse_prom_timestamp_ms};
 use crate::split::{format_prom_ts_ms, stitch_matrix_responses};
 use crate::state::AppState;
+use crate::usage::is_empty_prom_result;
 
 pub async fn handle_query(
     State(state): State<Arc<AppState>>,
@@ -120,6 +121,13 @@ async fn handle_promql_endpoint(
     }
 
     state.metrics.inc_rbac("allow");
+    let demand = if runtime.config.usage.enabled { extract_query_demand(&raw_query).ok() } else { None };
+    let dashboard_uid = headers.get("X-Dashboard-UID").or_else(|| headers.get("x-dashboard-uid")).and_then(|v| v.to_str().ok()).map(str::trim);
+    let rule_ref = match &caller.identity.kind {
+        CallerKind::Alerting { rule_uid, rule_folder } => rule_uid.as_deref().or(rule_folder.as_deref()),
+        _ => None,
+    };
+    let step_secs = input.step_ms.map(|ms| ms / 1_000);
     let Some(query) = plan.rewritten_query else {
         return prom_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", "missing enforced query");
     };
@@ -196,6 +204,20 @@ async fn handle_promql_endpoint(
             return match stitch_matrix_responses(&cold_resp.body, &hot_resp.body) {
                 Ok(stitched) => {
                     state.metrics.inc_split_query("ok");
+                    if let Some(d) = &demand {
+                        let qhits = state.usage.record_query(
+                            &runtime.config.usage,
+                            &plan.hot_pool,
+                            caller.caller_class,
+                            d,
+                            ctx.effective_age_ms() / 1_000,
+                            step_secs,
+                            is_empty_prom_result(&stitched),
+                            dashboard_uid,
+                            rule_ref,
+                        );
+                        state.metrics.inc_quarantine_hits(qhits);
+                    }
                     (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], stitched).into_response()
                 }
                 Err(err) => {
@@ -207,7 +229,23 @@ async fn handle_promql_endpoint(
     };
 
     match send_to_pool(&state, &runtime, &method, path, params, endpoint, route, &caller, ctx.effective_age_ms(), ctx.effective_span_ms(), started).await {
-        Ok(resp) => upstream_to_response(resp),
+        Ok(resp) => {
+            if let Some(d) = &demand {
+                let qhits = state.usage.record_query(
+                    &runtime.config.usage,
+                    &route.pool,
+                    caller.caller_class,
+                    d,
+                    ctx.effective_age_ms() / 1_000,
+                    step_secs,
+                    is_empty_prom_result(&resp.body),
+                    dashboard_uid,
+                    rule_ref,
+                );
+                state.metrics.inc_quarantine_hits(qhits);
+            }
+            upstream_to_response(resp)
+        }
         Err(resp) => resp,
     }
 }

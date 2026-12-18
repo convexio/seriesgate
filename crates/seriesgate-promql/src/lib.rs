@@ -4,6 +4,7 @@ pub mod matchers;
 mod plan;
 pub use plan::{Dispatch, PlanError, QueryInput, QueryPlan, SplitPlan, plan_query, plan_range_split};
 pub mod rewrite;
+pub mod usage;
 pub mod window;
 
 use seriesgate_core::MatcherError;
@@ -11,6 +12,10 @@ use thiserror::Error;
 
 pub use matchers::{MatchRewrite, enforce_match_params};
 pub use rewrite::{DENIED_SENTINEL_LABEL, EnforceOptions, EnforceResult, enforce_promql};
+pub use usage::{
+    AGG_AVG, AGG_COUNT, AGG_HISTOGRAM_QUANTILE, AGG_MAX, AGG_MIN, AGG_RATE, AGG_RAW, AGG_SUM, MetricSelectorDemand, QueryDemand, extract_expr_demand,
+    extract_match_demand, extract_query_demand,
+};
 pub use window::{EffectiveWindow, analyze_expr};
 
 /// Error returned while parsing, analyzing, or rewriting PromQL / `match[]` inputs.

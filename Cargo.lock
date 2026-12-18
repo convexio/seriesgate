@@ -2181,6 +2181,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "seriesgate-aggregate",
  "seriesgate-backfeed",
  "seriesgate-core",
  "seriesgate-identity",
@@ -2196,6 +2197,27 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "zstd",
+]
+
+[[package]]
+name = "seriesgate-aggregate"
+version = "0.5.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "http",
+ "prost",
+ "regex",
+ "reqwest",
+ "secrecy",
+ "seriesgate-backfeed",
+ "seriesgate-core",
+ "seriesgate-identity",
+ "seriesgate-remote",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

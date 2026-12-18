@@ -1,0 +1,20 @@
+apiVersion: 1
+
+datasources:
+  - name: Seriesgate-Adaptive
+    uid: seriesgate-adaptive
+    type: prometheus
+    access: proxy
+    url: http://127.0.0.1:29095
+    isDefault: true
+    editable: false
+    jsonData:
+      httpMethod: POST
+      prometheusType: Thanos
+      httpHeaderName1: Authorization
+      httpHeaderName2: X-Grafana-User
+      httpHeaderName3: X-Dashboard-UID
+    secureJsonData:
+      httpHeaderValue1: "Bearer e2e-trusted-proxy-token"
+      httpHeaderValue2: "carol"
+      httpHeaderValue3: "dash-adaptive-prod"

@@ -10,6 +10,7 @@ publish = false
 rust-version = "1.99"
 
 [workspace.dependencies]
+seriesgate-aggregate = { path = "crates/seriesgate-aggregate" }
 seriesgate-backfeed = { path = "crates/seriesgate-backfeed" }
 seriesgate-core = { path = "crates/seriesgate-core" }
 seriesgate-identity = { path = "crates/seriesgate-identity" }

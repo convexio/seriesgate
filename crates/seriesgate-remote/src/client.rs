@@ -12,7 +12,9 @@ use tracing::{info, warn};
 
 use crate::RemoteError;
 use crate::cache::{DiskCache, sha256_hex};
-use crate::protocol::{ARTIFACT_HEADER, HeartbeatCounters, HeartbeatPayload, INSTANCE_HEADER, RemoteStatus, derive_heartbeat_url};
+use crate::protocol::{
+    ARTIFACT_HEADER, HeartbeatCounters, HeartbeatPayload, INSTANCE_HEADER, RemoteStatus, UsagePayload, derive_heartbeat_url, derive_usage_url,
+};
 
 /// Outcome of a single configuration pull attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +42,7 @@ struct SyncState {
 pub struct RemoteClient {
     cfg: RemoteConfig,
     heartbeat_url: Option<String>,
+    usage_url: Option<String>,
     instance_id: String,
     version: String,
     client: reqwest::Client,
@@ -55,6 +58,7 @@ impl RemoteClient {
             .map_err(|err| RemoteError::Tls(err.to_string()))?;
 
         let heartbeat_url = derive_heartbeat_url(&cfg);
+        let usage_url = derive_usage_url(&cfg);
         let instance_id = cfg
             .instance_id
             .clone()
@@ -66,6 +70,7 @@ impl RemoteClient {
         Ok(Self {
             cfg,
             heartbeat_url,
+            usage_url,
             instance_id,
             version: version.into(),
             client,
@@ -79,8 +84,16 @@ impl RemoteClient {
         &self.cfg
     }
 
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
+    }
+
     pub fn heartbeat_url(&self) -> Option<&str> {
         self.heartbeat_url.as_deref()
+    }
+
+    pub fn usage_url(&self) -> Option<&str> {
+        self.usage_url.as_deref()
     }
 
     /// Load a validated last-known-good configuration from disk cache on startup (if configured and present).
@@ -270,6 +283,33 @@ impl RemoteClient {
         let resp = req.send().await.map_err(|err| RemoteError::Http(err.to_string()))?;
         if !resp.status().is_success() {
             return Err(RemoteError::Http(format!("heartbeat endpoint returned HTTP {}", resp.status())));
+        }
+        Ok(())
+    }
+
+    /// Send a bounded Adaptive Metrics demand & supply delta report (`POST <usage_url>`).
+    pub async fn send_usage(&self, mut payload: UsagePayload) -> Result<(), RemoteError> {
+        let Some(url) = &self.usage_url else {
+            return Ok(());
+        };
+        let snapshot = self.state.read().await.clone();
+        payload.instance_id = self.instance_id.clone();
+        payload.version = self.version.clone();
+        payload.applied_hash = snapshot.applied_hash.clone();
+
+        let mut req =
+            self.client.post(url).header(header::USER_AGENT, format!("seriesgate/{}", self.version)).header(INSTANCE_HEADER, &self.instance_id).json(&payload);
+
+        if let Some(hash) = &snapshot.applied_hash {
+            req = req.header(ARTIFACT_HEADER, hash);
+        }
+        if let Some(tok) = self.load_bearer_token() {
+            req = req.bearer_auth(tok.expose_secret());
+        }
+
+        let resp = req.send().await.map_err(|err| RemoteError::Http(err.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(RemoteError::Http(format!("usage endpoint returned HTTP {}", resp.status())));
         }
         Ok(())
     }

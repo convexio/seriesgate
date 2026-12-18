@@ -9,7 +9,7 @@ use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::Response;
 use seriesgate_core::{EndpointKind, QueryContext, classify_route};
 use seriesgate_identity::PeerIdentity;
-use seriesgate_promql::{PromqlError, enforce_match_params};
+use seriesgate_promql::{PromqlError, enforce_match_params, extract_match_demand};
 
 use crate::api::{authenticate_and_resolve, empty_array_response, endpoint_label, extract_policy_tenants, prom_error, send_to_pool, upstream_to_response};
 use crate::params::{ParamMap, format_unix_secs, now_unix_ms, parse_prom_timestamp_ms};
@@ -112,6 +112,12 @@ async fn handle_match_endpoint(
     }
 
     let user_matches = params.get_all("match[]");
+    let metadata_demand = if runtime.config.usage.enabled && !user_matches.is_empty() {
+        let queried_label = path.strip_prefix("/api/v1/label/").and_then(|rest| rest.strip_suffix("/values"));
+        Some(extract_match_demand(&user_matches, queried_label))
+    } else {
+        None
+    };
     let rewritten = match enforce_match_params(&user_matches, &caller.access.dnf, runtime.config.guardrails.max_dnf_match_fanout) {
         Ok(r) => r,
         Err(PromqlError::MatchFanoutExceeded { expanded, max }) => {
@@ -148,7 +154,23 @@ async fn handle_match_endpoint(
     };
 
     match send_to_pool(&state, &runtime, &method, path, params, endpoint, route, &caller, ctx.effective_age_ms(), ctx.effective_span_ms(), started).await {
-        Ok(resp) => upstream_to_response(resp),
+        Ok(resp) => {
+            if let Some(d) = &metadata_demand {
+                let qhits = state.usage.record_query(
+                    &runtime.config.usage,
+                    &route.pool,
+                    caller.caller_class,
+                    d,
+                    ctx.effective_age_ms() / 1_000,
+                    None,
+                    false,
+                    None,
+                    None,
+                );
+                state.metrics.inc_quarantine_hits(qhits);
+            }
+            upstream_to_response(resp)
+        }
         Err(resp) => resp,
     }
 }
