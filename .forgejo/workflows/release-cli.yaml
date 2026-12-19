@@ -1,0 +1,248 @@
+# Multi-platform release workflow for the `seriesgate` binary:
+# builds stripped binaries for linux (amd64, arm64) and macOS (arm64, amd64;
+# Developer ID-signed & Apple-notarized), uploads to Forgejo Releases and
+# GitHub Releases (github.com/convexio/seriesgate), and updates
+# github.com/convexio/homebrew-tap (Formula + Cask).
+name: Release CLI
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Dry-run/build version without leading v (default: Cargo.toml version)"
+        required: false
+
+concurrency:
+  group: seriesgate-release-cli-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CI_CACHE_URL: http://ci-cache.forgejo-ci.svc.cluster.local:8080/seriesgate
+  CI_KIT_RAW_URL: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/raw/branch/main
+  ZIG_VERSION: "0.17.0"
+  ZIG_WHEEL: https://files.pythonhosted.org/packages/fe/6f/e1c380fe61db36cb464d5d4d18c557338812500986885373e2550d4ebf6b/ziglang-0.17.0-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl
+  ZIG_WHEEL_SHA256: 97079827064a7492cce5541ceb438ae8003ce1e54e399676da2d62fb7a5dc08b
+  ZIGBUILD_VERSION: "0.24.0"
+
+jobs:
+  build-linux:
+    name: Build Linux Binaries (amd64 & arm64)
+    runs-on: ci-kata-large
+    container:
+      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/rust-ci:main-1593@sha256:434a15616bebcff1073722b2c4b74d7b3b4c5469c71778e00c23f8e8370ec14a
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_HOME: /tmp/cargo
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      RUSTC_WRAPPER: /opt/rust-ci/bin/sccache
+      SCCACHE_WEBDAV_ENDPOINT: http://ci-cache.forgejo-ci.svc.cluster.local:8080/seriesgate/sccache
+      SCCACHE_WEBDAV_DISABLE_CREATE_DIR: "true"
+    steps:
+      - name: Checkout repository
+        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/git-checkout@v1
+        with:
+          token: ${{ github.token }}
+
+      - name: Restore Cargo registry cache
+        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/cargo-cache@v1
+        with:
+          mode: restore
+          ci_cache_url: ${{ env.CI_CACHE_URL }}
+          cargo_home: /tmp/cargo
+
+      - name: Build Linux amd64 and arm64 tarballs
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${INPUT_VERSION:-${GITHUB_REF_NAME#v}}"
+          if [ "${GITHUB_REF_TYPE:-}" != "tag" ] && [ -z "${INPUT_VERSION:-}" ]; then
+            version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          fi
+          mkdir -p "$CARGO_HOME" /tmp/zig /tmp/zigbuild dist
+
+          sccache --zero-stats || true
+          RUSTFLAGS="-C link-arg=-fuse-ld=lld" \
+            cargo build --locked --release -p seriesgate --bin seriesgate
+
+          rustup target add aarch64-unknown-linux-gnu
+          curl -fsSL -o /tmp/zig.whl "$ZIG_WHEEL"
+          echo "$ZIG_WHEEL_SHA256  /tmp/zig.whl" | sha256sum -c -
+          python3 -m zipfile -e /tmp/zig.whl /tmp/zig
+          chmod 0755 /tmp/zig/ziglang/zig
+          RUSTC_WRAPPER="" cargo install --locked --version "$ZIGBUILD_VERSION" --root /tmp/zigbuild cargo-zigbuild
+          export PATH="/tmp/zig/ziglang:/tmp/zigbuild/bin:$PATH"
+
+          cargo zigbuild --locked --release --target aarch64-unknown-linux-gnu.2.34 -p seriesgate --bin seriesgate
+          sccache --show-stats || true
+
+          tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
+            -C target/release -czf "dist/seriesgate-${version}-linux-amd64.tar.gz" seriesgate
+          tar --sort=name --mtime='UTC 2026-01-01' --owner=0 --group=0 --numeric-owner \
+            -C target/aarch64-unknown-linux-gnu/release -czf "dist/seriesgate-${version}-linux-arm64.tar.gz" seriesgate
+          ls -lh dist/
+
+      - name: Upload Linux release archives
+        uses: https://data.forgejo.org/forgejo/upload-artifact@v5
+        with:
+          name: dist-linux
+          path: dist/seriesgate-*.tar.gz
+
+  build-macos:
+    name: Build, Sign & Notarize macOS Binaries (arm64 & amd64)
+    runs-on: macos-arm64
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+    steps:
+      - name: Checkout repository
+        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/git-checkout@v1
+        with:
+          token: ${{ github.token }}
+
+      - name: Build, Developer ID-sign, and notarize macOS tarballs
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          APPLE_CERT_P12_B64: ${{ secrets.APPLE_CERT_P12_B64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_SIGN_IDENTITY_APP: ${{ secrets.APPLE_SIGN_IDENTITY_APP }}
+          APPLE_NOTARY_KEY_B64: ${{ secrets.APPLE_NOTARY_KEY_B64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.local/share/mise/shims:$HOME/.cargo/bin:/opt/homebrew/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+          version="${INPUT_VERSION:-${GITHUB_REF_NAME#v}}"
+          if [ "${GITHUB_REF_TYPE:-}" != "tag" ] && [ -z "${INPUT_VERSION:-}" ]; then
+            version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          fi
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --locked --release --target aarch64-apple-darwin -p seriesgate --bin seriesgate
+          cargo build --locked --release --target x86_64-apple-darwin -p seriesgate --bin seriesgate
+
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          curl -fsSL "${CI_KIT_RAW_URL}/scripts/macos-sign-cli.sh" -o "$work/macos-sign-cli.sh"
+
+          sign_extra=()
+          case "$version" in
+            *-*) sign_extra=(--allow-adhoc) ;;
+          esac
+          if [ "${GITHUB_REF_TYPE:-}" != "tag" ]; then
+            sign_extra=(--allow-adhoc)
+          fi
+
+          bash "$work/macos-sign-cli.sh" \
+            --binary seriesgate \
+            --version "$version" \
+            --out-dir dist \
+            --identifier "de.convexio.seriesgate" \
+            --arm64 target/aarch64-apple-darwin/release/seriesgate \
+            --amd64 target/x86_64-apple-darwin/release/seriesgate \
+            "${sign_extra[@]+"${sign_extra[@]}"}"
+          ls -lh dist/
+
+      - name: Upload macOS release archives
+        uses: https://data.forgejo.org/forgejo/upload-artifact@v5
+        with:
+          name: dist-macos
+          path: dist/seriesgate-*.tar.gz
+
+  publish:
+    name: Publish Forgejo Release, GitHub Release & Homebrew Tap
+    needs: [build-linux, build-macos]
+    if: ${{ github.ref_type == 'tag' }}
+    runs-on: ci-kata
+    container:
+      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/release-tools:main-1592@sha256:3738c5e807ff284df549b7be34153aff6e03a1fe1c1a4589de2697a77a27f25a
+    steps:
+      - name: Checkout repository
+        uses: https://afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/ci-kit/actions/git-checkout@v1
+        with:
+          token: ${{ github.token }}
+
+      - name: Download release archives
+        uses: https://data.forgejo.org/forgejo/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Upload Forgejo Release, GitHub Release, and update Homebrew tap
+        env:
+          REPO_TOKEN: ${{ github.token }}
+          GITHUB_RELEASE_TOKEN: ${{ secrets.GITHUB_RELEASE_TOKEN }}
+          HOMEBREW_TAP_SSH_KEY_B64: ${{ secrets.HOMEBREW_TAP_SSH_KEY_B64 }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+
+          (
+            cd dist
+            sha256sum \
+              "seriesgate-${version}-darwin-arm64.tar.gz" \
+              "seriesgate-${version}-darwin-amd64.tar.gz" \
+              "seriesgate-${version}-linux-arm64.tar.gz" \
+              "seriesgate-${version}-linux-amd64.tar.gz" > SHA256SUMS
+          )
+          cat dist/SHA256SUMS
+
+          ci-kit release upload \
+            --tag "$tag" \
+            --title "Seriesgate ${tag}" \
+            "dist/seriesgate-${version}-darwin-arm64.tar.gz" \
+            "dist/seriesgate-${version}-darwin-amd64.tar.gz" \
+            "dist/seriesgate-${version}-linux-arm64.tar.gz" \
+            "dist/seriesgate-${version}-linux-amd64.tar.gz" \
+            dist/SHA256SUMS
+
+          if [ -z "${GITHUB_RELEASE_TOKEN:-}" ]; then
+            echo "GITHUB_RELEASE_TOKEN not configured; Forgejo Release published, skipping GitHub Release & Homebrew tap update."
+            exit 0
+          fi
+
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          curl -fsSL "${CI_KIT_RAW_URL}/scripts/github-release-upload.sh" -o "$work/github-release-upload.sh"
+          bash "$work/github-release-upload.sh" \
+            --repo convexio/seriesgate \
+            --tag "$tag" \
+            --title "Seriesgate ${tag}" \
+            "dist/seriesgate-${version}-darwin-arm64.tar.gz" \
+            "dist/seriesgate-${version}-darwin-amd64.tar.gz" \
+            "dist/seriesgate-${version}-linux-arm64.tar.gz" \
+            "dist/seriesgate-${version}-linux-amd64.tar.gz" \
+            dist/SHA256SUMS
+
+          case "$version" in
+            *-*)
+              echo "Skipping Homebrew tap update for pre-release ${version}."
+              ;;
+            *)
+              curl -fsSL "${CI_KIT_RAW_URL}/scripts/update-homebrew-tap.sh" -o "$work/update-homebrew-tap.sh"
+              bash "$work/update-homebrew-tap.sh" \
+                --name seriesgate \
+                --binary seriesgate \
+                --version "$version" \
+                --sha256sums dist/SHA256SUMS \
+                --base-url "https://github.com/convexio/seriesgate/releases/download/${tag}" \
+                --desc "Workload-aware Thanos/Prometheus query router, LDAP/OIDC LBAC proxy, and alert backfeed bridge" \
+                --homepage "https://github.com/convexio/seriesgate" \
+                --license "Apache-2.0" \
+                --cask \
+                --require-darwin \
+                --require-linux \
+                --git-name "Seriesgate CI" \
+                --git-email "ci@convexio.de"
+              ;;
+          esac
