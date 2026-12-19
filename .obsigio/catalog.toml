@@ -1,0 +1,73 @@
+# Obsigio Autonomous Conductor Product & Quality Catalog
+
+[product]
+slug = "seriesgate"
+display_name = "Seriesgate"
+tier = 2
+default_branch = "main"
+skills = [
+  "convexio-product-standard",
+  "repo-standards",
+  "convexio-verification",
+  "convexio-rust",
+  "convexio-cli",
+  "convexio-helm-release",
+  "forgejo-ci",
+]
+
+[[modules]]
+slug = "proxy-core"
+code_paths = [
+  "crates/seriesgate-core/**",
+  "crates/seriesgate-promql/**",
+  "crates/seriesgate-identity/**",
+  "crates/seriesgate-aggregate/**",
+]
+disciplines = ["issue-delivery", "architecture-review", "security-hardening", "quality-perf"]
+verify_commands = [
+  "cargo fmt --all --check",
+  "cargo clippy --workspace --all-targets -- -D warnings",
+  "cargo deny check",
+  "cargo nextest run --workspace --locked",
+]
+
+[[modules]]
+slug = "proxy-runtime"
+code_paths = [
+  "crates/seriesgate/**",
+  "crates/seriesgate-remote/**",
+  "crates/seriesgate-backfeed/**",
+  "crates/seriesgate-storeapi/**",
+  "tests/**",
+]
+disciplines = ["issue-delivery", "security-hardening", "quality-perf"]
+verify_commands = ["mise run check"]
+
+[[modules]]
+slug = "helm-and-docs"
+code_paths = [
+  "charts/seriesgate/**",
+  "dashboards/**",
+  "docs/**",
+  "examples/**",
+  "scripts/**",
+  "Dockerfile",
+]
+disciplines = ["gold-standard-audit", "docs-sync", "security-hardening"]
+verify_commands = [
+  "bash scripts/check-public-hygiene.sh",
+  "sh scripts/chart-check --strict",
+]
+notes = "Public Apache-2.0 repository mirrored to GitHub. Keep all code, charts, examples, and documentation strictly generic and free of private hostnames or customer references."
+
+[[cadences]]
+slug = "gold-standard-drift-audit"
+module = "helm-and-docs"
+discipline = "gold-standard-audit"
+soft_days = 7
+hard_days = 14
+watermark = "quality_signal"
+harness = "codex"
+agent_identity = "obsigio-arch"
+sandbox_profile = "obsigio-coding-kata"
+prompt_hint = "Run ci-kit repo-lint --json, bash scripts/check-public-hygiene.sh, mise run check, sh scripts/chart-check --strict, and workflow/doc/hygiene checks; emit artifacts/gold-standard-scorecard.json and file bounded findings for any Convexio Gold Standard or public-mirror hygiene drift."
