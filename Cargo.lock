@@ -2165,7 +2165,7 @@ dependencies = [
 
 [[package]]
 name = "seriesgate"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "arc-swap",
  "axum",
@@ -2201,7 +2201,7 @@ dependencies = [
 
 [[package]]
 name = "seriesgate-aggregate"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "axum",
  "bytes",
@@ -2222,7 +2222,7 @@ dependencies = [
 
 [[package]]
 name = "seriesgate-backfeed"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bytes",
  "http",
@@ -2242,7 +2242,7 @@ dependencies = [
 
 [[package]]
 name = "seriesgate-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "hex",
  "proptest",
@@ -2255,7 +2255,7 @@ dependencies = [
 
 [[package]]
 name = "seriesgate-identity"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2279,7 +2279,7 @@ dependencies = [
 
 [[package]]
 name = "seriesgate-promql"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "promql-parser",
  "serde",
@@ -2289,7 +2289,7 @@ dependencies = [
 
 [[package]]
 name = "seriesgate-remote"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "axum",
  "hex",
@@ -2308,7 +2308,7 @@ dependencies = [
 
 [[package]]
 name = "seriesgate-storeapi"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "arc-swap",
  "bytes",
