@@ -1,5 +1,4 @@
 [tools]
-rust = { version = "1.99.1", components = "clippy,rustfmt" }
 "aqua:EmbarkStudios/cargo-deny" = "0.20.2"
 "aqua:nextest-rs/nextest/cargo-nextest" = "0.9.149"
 
