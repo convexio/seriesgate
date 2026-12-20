@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM docker.io/library/rust:1.99-bookworm AS builder
+FROM docker.io/library/rust:1.100-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS builder
 WORKDIR /src
 
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
