@@ -1,34 +1,21 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Config } from '@docusaurus/types';
 import type * as Preset from '@docusaurus/preset-classic';
+import {
+	createCodeTheme,
+	createConvexioFooter,
+	createFasterFuture,
+	createMermaidThemeConfig,
+	LIGHT_CODE_COLORS
+} from '@ops/docs-kit/config';
+import { remarkRepoLinks } from '@ops/docs-kit/plugins';
 import { themes as prism } from 'prism-react-renderer';
 
+const here = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(here, '..');
 const siteUrl = (process.env.SERIESGATE_SITE_URL ?? 'https://docs.seriesgate.dev').replace(/\/+$/, '');
-
-const lightCodeColors: Record<string, string> = {
-	'#36acaa': '#167875',
-	'#00a4db': '#006e96',
-	'#d73a49': '#bd2c3c',
-	'#e3116c': '#bd0e5a'
-};
-
-const codeTheme = (theme: typeof prism.github, colors: Record<string, string> = {}) => ({
-	...theme,
-	plain: {
-		...theme.plain,
-		color: 'var(--sg-foreground)',
-		backgroundColor: 'var(--sg-code-background)'
-	},
-	styles: [
-		...theme.styles.map(({ types, style }) => ({
-			types,
-			style: { ...style, ...(style.color && { color: colors[style.color] ?? style.color }) }
-		})),
-		{
-			types: ['comment', 'prolog', 'doctype', 'cdata'],
-			style: { color: 'var(--sg-muted-foreground)' }
-		}
-	]
-});
+const repoUrl = process.env.SERIESGATE_REPO_URL ?? 'https://github.com/convexio/seriesgate';
 
 const config: Config = {
 	title: 'Seriesgate',
@@ -38,22 +25,7 @@ const config: Config = {
 	baseUrl: process.env.SERIESGATE_SITE_BASE ?? '/',
 	onBrokenLinks: 'throw',
 	onBrokenAnchors: 'throw',
-	future: {
-		v4: {
-			removeLegacyPostBuildHeadAttribute: true
-		},
-		faster: {
-			swcJsLoader: true,
-			swcJsMinimizer: true,
-			swcHtmlMinimizer: true,
-			lightningCssMinimizer: true,
-			mdxCrossCompilerCache: true,
-			rspackBundler: true,
-			rspackPersistentCache: true,
-			ssgWorkerThreads: true,
-			gitEagerVcs: false
-		}
-	},
+	future: createFasterFuture(),
 	markdown: {
 		format: 'detect',
 		mermaid: true,
@@ -84,7 +56,15 @@ const config: Config = {
 				path: '../docs',
 				routeBasePath: 'reference',
 				sidebarPath: './sidebars.reference.ts',
-				include: ['**/*.md']
+				include: ['**/*.md'],
+				exclude: ['dev/**'],
+				beforeDefaultRemarkPlugins: [
+					remarkRepoLinks({
+						docsDir: path.join(repoRoot, 'docs'),
+						repoRoot,
+						repoUrl
+					})
+				]
 			}
 		]
 	],
@@ -118,10 +98,11 @@ const config: Config = {
 				{ href: 'https://github.com/convexio/seriesgate', label: 'GitHub', position: 'right' }
 			]
 		},
-		mermaid: { theme: { light: 'neutral', dark: 'dark' } },
-		footer: {
-			style: 'dark',
-			links: [
+		mermaid: createMermaidThemeConfig(),
+		footer: createConvexioFooter({
+			productName: 'Seriesgate (Apache-2.0)',
+			productOrigin: 'https://www.seriesgate.dev',
+			columns: [
 				{
 					title: 'Guides',
 					items: [
@@ -139,21 +120,12 @@ const config: Config = {
 						{ label: 'Helm & PQC TLS', to: '/deployment/helm-and-tls' },
 						{ label: 'Architecture Spec', to: '/reference/architecture' }
 					]
-				},
-				{
-					title: 'Project',
-					items: [
-						{ label: 'Seriesgate Website', href: 'https://www.seriesgate.dev/' },
-						{ label: 'GitHub', href: 'https://github.com/convexio/seriesgate' },
-						{ label: 'Convexio', href: 'https://www.convexio.de/' }
-					]
 				}
-			],
-			copyright: `© ${new Date().getFullYear()} Convexio GmbH · Seriesgate (Apache-2.0)`
-		},
+			]
+		}),
 		prism: {
-			theme: codeTheme(prism.github, lightCodeColors),
-			darkTheme: codeTheme(prism.dracula),
+			theme: createCodeTheme(prism.github, LIGHT_CODE_COLORS),
+			darkTheme: createCodeTheme(prism.dracula),
 			additionalLanguages: ['toml', 'bash', 'json', 'yaml', 'rust', 'ini']
 		}
 	} satisfies Preset.ThemeConfig
