@@ -180,7 +180,7 @@ jobs:
       - name: Generate SHA256SUMS, mirror to GitHub Release, and update Homebrew tap
         env:
           REPO_TOKEN: ${{ github.token }}
-          GITHUB_RELEASE_TOKEN: ${{ secrets.GITHUB_RELEASE_TOKEN }}
+          GITHUB_RELEASE_TOKEN: ${{ secrets.GH_RELEASE_TOKEN }}
           HOMEBREW_TAP_SSH_KEY_B64: ${{ secrets.HOMEBREW_TAP_SSH_KEY_B64 }}
         run: |
           set -euo pipefail
@@ -209,7 +209,7 @@ jobs:
           bash "$work/forgejo-release-asset.sh" upload "$tag" "$work/dist/SHA256SUMS"
 
           if [ -z "${GITHUB_RELEASE_TOKEN:-}" ]; then
-            echo "GITHUB_RELEASE_TOKEN not configured; Forgejo Release published, skipping GitHub Release & Homebrew tap update."
+            echo "GH_RELEASE_TOKEN not configured; Forgejo Release published, skipping GitHub Release & Homebrew tap update."
             exit 0
           fi
 
