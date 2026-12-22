@@ -1,0 +1,43 @@
+# Promote the `verified-<tree>` seriesgate-docs image tagged during PR CI to `main-<n>`
+# and notify enno/renovate when PACKAGE_TOKEN is provisioned in Forgejo.
+name: Promote
+
+on:
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: seriesgate-release
+  cancel-in-progress: false
+
+jobs:
+  check-token:
+    name: Check registry token
+    if: startsWith(github.event.head_commit.message, 'Merge pull request ')
+    runs-on: ci-kata
+    outputs:
+      ready: ${{ steps.tok.outputs.ready }}
+    steps:
+      - name: Check whether PACKAGE_TOKEN is configured
+        id: tok
+        env:
+          PACKAGE_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
+        run: |
+          if [ -n "${PACKAGE_TOKEN:-}" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "PACKAGE_TOKEN not yet provisioned in enno/ops; skipping OCI promotion"
+          fi
+
+  promote:
+    name: Promote verified docs image
+    needs: [check-token]
+    if: needs.check-token.outputs.ready == 'true'
+    uses: ops/ci-kit/.forgejo/workflows/promote.yaml@main
+    with:
+      images: convexio/seriesgate-docs
+      registry_username: seriesgate-packages
+      project_label: seriesgate
+    secrets: inherit
