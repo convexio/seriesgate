@@ -49,7 +49,7 @@ jobs:
         run: |
           set -eu
           ci-kit scope --token "$REPO_TOKEN" \
-            --exclude 'rust_changed=^(docs/|charts/|scripts/chart-check|README\.md|AGENTS\.md|CLAUDE\.md|LICENSE|\.forgejo/CODEOWNERS)' \
+            --exclude 'rust_changed=^(docs/|site/|charts/|scripts/chart-check|README\.md|AGENTS\.md|CLAUDE\.md|LICENSE|\.forgejo/CODEOWNERS)' \
             --include 'helm_changed=^(charts/|scripts/chart-check|\.forgejo/workflows/check\.yaml)'
 
   secrets:
@@ -117,10 +117,157 @@ jobs:
       release_name: seriesgate
       strict: true
 
+  docs-check:
+    name: Docs Site Check (Docusaurus)
+    needs: [plan]
+    if: needs.plan.outputs.skip_check != 'true'
+    runs-on: ci-kata-large
+    container:
+      image: docker.io/library/node:26-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          lfs: false
+
+      - name: Build Docusaurus site, typecheck, and assemble layer
+        env:
+          TREE_SHA: ${{ needs.plan.outputs.tree_sha }}
+        run: |
+          set -eu
+          mkdir -p /tmp/docs-logs
+
+          ci_put() {
+            node -e 'const fs=require("node:fs");(async()=>{const r=await fetch(process.argv[2],{method:"PUT",body:fs.readFileSync(process.argv[1]),signal:AbortSignal.timeout(Number(process.argv[3]||30000))});if(!r.ok)throw new Error(`PUT ${process.argv[2]}: HTTP ${r.status}`);})().catch(e=>{console.error(e);process.exit(1);});' "$1" "$2" "${3:-30000}"
+          }
+          ci_get_opt() {
+            node -e 'const fs=require("node:fs");(async()=>{const r=await fetch(process.argv[1],{signal:AbortSignal.timeout(Number(process.argv[3]||30000))});if(!r.ok)process.exit(1);fs.writeFileSync(process.argv[2],Buffer.from(await r.arrayBuffer()));})().catch(()=>process.exit(1));' "$1" "$2" "${3:-30000}"
+          }
+
+          t_nm="$(date +%s)"
+          lock_hash="$( (sha256sum site/package-lock.json site/.npmrc; node -v; uname -m) | sha256sum | cut -c1-24 )"
+          nm_url="${CI_CACHE_URL}/nm/site-${lock_hash}.tar.gz"
+          pid_save_nm=""
+          if ci_get_opt "$nm_url" /tmp/site-nm.tar.gz 60000 && tar -xzf /tmp/site-nm.tar.gz -C site 2>/dev/null; then
+            rm -f /tmp/site-nm.tar.gz
+            echo "Restored cached site/node_modules $lock_hash in $(( $(date +%s) - t_nm ))s"
+          else
+            rm -f /tmp/site-nm.tar.gz
+            npm --prefix site ci --prefer-offline --no-audit --no-fund
+            echo "Installed site/node_modules $lock_hash via npm ci in $(( $(date +%s) - t_nm ))s"
+            (
+              tar --exclude='node_modules/.cache' -czf /tmp/site-nm-upload.tar.gz -C site node_modules 2>/dev/null \
+                && ci_put /tmp/site-nm-upload.tar.gz "$nm_url" 90000 >/dev/null 2>&1 || true
+              rm -f /tmp/site-nm-upload.tar.gz
+            ) &
+            pid_save_nm=$!
+          fi
+
+          (
+            t0="$(date +%s)"
+            (cd site && ./node_modules/.bin/docusaurus build)
+            echo "docusaurus build finished in $(( $(date +%s) - t0 ))s"
+          ) > /tmp/docs-logs/build.log 2>&1 &
+          pid_build=$!
+
+          (
+            t0="$(date +%s)"
+            npm --prefix site run typecheck
+            echo "typecheck finished in $(( $(date +%s) - t0 ))s"
+          ) > /tmp/docs-logs/typecheck.log 2>&1 &
+          pid_typecheck=$!
+
+          rc_build=0;     wait "$pid_build"     || rc_build=$?
+          rc_typecheck=0; wait "$pid_typecheck" || rc_typecheck=$?
+
+          echo "=== Docusaurus build (exit $rc_build) ==="
+          cat /tmp/docs-logs/build.log
+          echo "=== Site typecheck (exit $rc_typecheck) ==="
+          cat /tmp/docs-logs/typecheck.log
+          if [ "$rc_build" -ne 0 ] || [ "$rc_typecheck" -ne 0 ]; then
+            if [ -n "$pid_save_nm" ]; then wait "$pid_save_nm" || true; fi
+            exit 1
+          fi
+
+          site/image/layer.sh /tmp/docs-layer.tar
+          ci_put /tmp/docs-layer.tar "${CI_CACHE_URL}/docs-layer/${TREE_SHA}.tar" 30000 &
+          pid_put_layer=$!
+          ci_put site/image/smoke.sh "${CI_CACHE_URL}/docs-layer/${TREE_SHA}-smoke.sh" 15000 &
+          pid_put_smoke=$!
+          rc_put1=0; wait "$pid_put_layer" || rc_put1=$?
+          rc_put2=0; wait "$pid_put_smoke" || rc_put2=$?
+          if [ -n "$pid_save_nm" ]; then
+            wait "$pid_save_nm" || true
+          fi
+          [ "$rc_put1" -eq 0 ] && [ "$rc_put2" -eq 0 ]
+
+  docs-smoke:
+    name: Docs Site Smoke Test
+    needs: [plan, docs-check]
+    if: needs.plan.outputs.skip_check != 'true'
+    runs-on: ci-kata
+    container:
+      image: docker.io/nginxinc/nginx-unprivileged@sha256:ee1643aef6b99d1058aa79b74679ba3e63094a98a1144a4326def7bae77d293b
+    steps:
+      - name: Smoke test documentation layer
+        env:
+          TREE_SHA: ${{ needs.plan.outputs.tree_sha }}
+        run: |
+          set -eu
+          wget -q -O /tmp/docs-layer.tar "${CI_CACHE_URL}/docs-layer/${TREE_SHA}.tar"
+          wget -q -O /tmp/smoke.sh "${CI_CACHE_URL}/docs-layer/${TREE_SHA}-smoke.sh"
+          SMOKE_PORT=8081 sh /tmp/smoke.sh /tmp/docs-layer.tar
+
+  docs-image:
+    name: Build & Verify Docs OCI Image
+    needs: [plan, docs-check, docs-smoke]
+    if: needs.plan.outputs.skip_check != 'true'
+    runs-on: ci-kata
+    container:
+      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/release-tools:main-2316@sha256:7220213d4e4f5fb7df1b414abb4b040e43d2c081732f26c99f8b484a345270b9
+    env:
+      REGISTRY_HOST: afar-unnamed-tripping-matchbook-speech-finer.hf40.de
+      DOCS_REPO: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/seriesgate-docs
+      DOCS_BASE: docker.io/nginxinc/nginx-unprivileged@sha256:ee1643aef6b99d1058aa79b74679ba3e63094a98a1144a4326def7bae77d293b
+    steps:
+      - name: Assemble and publish seriesgate-docs OCI image
+        env:
+          PACKAGE_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
+          PACKAGE_USER: ${{ secrets.PACKAGE_USER }}
+          TREE_SHA: ${{ needs.plan.outputs.tree_sha }}
+        run: |
+          set -eu
+          curl -fsS --max-time 30 -o /tmp/docs-layer.tar "${CI_CACHE_URL}/docs-layer/${TREE_SHA}.tar"
+          if [ -z "${PACKAGE_TOKEN:-}" ]; then
+            echo "PACKAGE_TOKEN not yet provisioned; verified docs layer locally"
+            exit 0
+          fi
+          auth_dir="$(mktemp -d)"
+          trap 'rm -rf "$auth_dir" /tmp/docs-layer.tar' EXIT
+          export DOCKER_CONFIG="$auth_dir"
+          printf '%s' "$PACKAGE_TOKEN" | crane auth login --username "${PACKAGE_USER:-seriesgate-packages}" --password-stdin "$REGISTRY_HOST" >/dev/null
+          tag_tree="verified-${TREE_SHA}"
+          tag_sha="sha-${GITHUB_SHA}"
+          crane mutate --platform linux/amd64 \
+            --append /tmp/docs-layer.tar \
+            --label "org.opencontainers.image.title=Seriesgate Documentation" \
+            --label "org.opencontainers.image.vendor=Convexio" \
+            --label "org.opencontainers.image.licenses=Apache-2.0" \
+            --label "org.opencontainers.image.source=https://github.com/convexio/seriesgate" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "io.convexio.base-image=${DOCS_BASE}" \
+            --tag "${DOCS_REPO}:${tag_tree}" \
+            "${DOCS_BASE}" >/dev/null
+          digest="$(crane digest --platform linux/amd64 "${DOCS_REPO}:${tag_tree}")"
+          ref="${DOCS_REPO}@${digest}"
+          crane tag "$ref" "$tag_sha"
+          echo "Published ${DOCS_REPO}:${tag_tree} and :${tag_sha} (${digest})"
+
   check:
     name: Check
-    needs: [plan, secrets, rust-check, helm-check]
-    if: always() && needs.plan.result == 'success' && (needs.secrets.result == 'success' || needs.secrets.result == 'skipped') && (needs.rust-check.result == 'success' || needs.rust-check.result == 'skipped') && (needs.helm-check.result == 'success' || needs.helm-check.result == 'skipped')
+    needs: [plan, secrets, rust-check, helm-check, docs-check, docs-smoke, docs-image]
+    if: always() && needs.plan.result == 'success' && (needs.secrets.result == 'success' || needs.secrets.result == 'skipped') && (needs.rust-check.result == 'success' || needs.rust-check.result == 'skipped') && (needs.helm-check.result == 'success' || needs.helm-check.result == 'skipped') && (needs.docs-check.result == 'success' || needs.docs-check.result == 'skipped') && (needs.docs-smoke.result == 'success' || needs.docs-smoke.result == 'skipped') && (needs.docs-image.result == 'success' || needs.docs-image.result == 'skipped')
     runs-on: ci-kata
     steps:
       - name: Record verified tree hint
