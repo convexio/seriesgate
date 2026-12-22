@@ -12,6 +12,8 @@ skills = [
   "convexio-rust",
   "convexio-cli",
   "convexio-helm-release",
+  "convexio-docs",
+  "convexio-brand",
   "convexio-legacy-cleanup",
   "forgejo-ci",
 ]
@@ -60,6 +62,18 @@ verify_commands = [
   "sh scripts/chart-check --strict",
 ]
 notes = "Public Apache-2.0 repository mirrored to GitHub. Keep all code, charts, examples, and documentation strictly generic and free of private hostnames or customer references."
+
+[[modules]]
+slug = "docs-site"
+code_paths = ["site/**", "docs/**", "branding/palette.css"]
+disciplines = ["docs-audit", "docs-improve", "docs-sync"]
+sandbox_profile = "obsigio-coding-kata"
+verify_commands = [
+  "bash scripts/check-public-hygiene.sh",
+  "npm --prefix site run typecheck",
+  "npm --prefix site run build",
+]
+notes = "Documentation site at docs.seriesgate.dev built on @ops/docs-kit with Seriesgate's signal vermilion branding/palette.css."
 
 [[cadences]]
 slug = "gold-standard-drift-audit"

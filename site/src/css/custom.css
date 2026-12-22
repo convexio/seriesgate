@@ -1,123 +1,21 @@
+@import '../../../branding/palette.css';
 @import '@fontsource-variable/ibm-plex-sans';
+@import '@ops/docs-kit/theme.css';
 
-:root {
-	--sg-background: oklch(0.985 0.003 210);
-	--sg-surface: oklch(1 0 0);
-	--sg-sidebar: oklch(0.96 0.005 210);
-	--sg-foreground: oklch(0.19 0.015 220);
-	--sg-muted: oklch(0.95 0.006 210);
-	--sg-muted-foreground: oklch(0.44 0.016 220);
-	--sg-border: oklch(0.86 0.01 210);
-	--sg-input: oklch(0.56 0.016 215);
-	--sg-code-background: oklch(0.965 0.004 210);
-	--sg-link: oklch(0.42 0.1 205);
-	--sg-selection-muted: oklch(0.935 0.018 205);
-	--sg-action: oklch(0.42 0.1 205);
-	--sg-action-hover: oklch(0.36 0.1 205);
-	--sg-action-foreground: oklch(0.99 0 0);
-	--sg-focus: oklch(0.45 0.11 205);
-	--sg-radius: 0.45rem;
-	--sg-font-sans: 'IBM Plex Sans Variable', ui-sans-serif, system-ui, sans-serif;
-}
-
-html[data-theme='dark'] {
-	--sg-background: oklch(0.175 0.009 225);
-	--sg-surface: oklch(0.21 0.011 225);
-	--sg-sidebar: oklch(0.155 0.008 225);
-	--sg-foreground: oklch(0.94 0.006 210);
-	--sg-muted: oklch(0.25 0.012 225);
-	--sg-muted-foreground: oklch(0.73 0.012 210);
-	--sg-border: oklch(0.33 0.014 225);
-	--sg-input: oklch(0.57 0.016 220);
-	--sg-code-background: oklch(0.145 0.008 225);
-	--sg-link: oklch(0.75 0.11 200);
-	--sg-selection-muted: oklch(0.27 0.025 205);
-	--sg-action: oklch(0.75 0.11 200);
-	--sg-action-hover: oklch(0.81 0.11 200);
-	--sg-action-foreground: oklch(0.16 0.015 225);
-	--sg-focus: oklch(0.75 0.11 200);
-}
-
+/* Map Seriesgate's canonical --sg-* palette tokens into @ops/docs-kit. */
 :root,
 html[data-theme='dark'] {
-	--ifm-color-primary: var(--sg-link);
-	--ifm-color-primary-dark: color-mix(in oklch, var(--sg-link), black 10%);
-	--ifm-color-primary-darker: color-mix(in oklch, var(--sg-link), black 20%);
-	--ifm-color-primary-darkest: color-mix(in oklch, var(--sg-link), black 30%);
-	--ifm-color-primary-light: color-mix(in oklch, var(--sg-link), white 10%);
-	--ifm-color-primary-lighter: color-mix(in oklch, var(--sg-link), white 20%);
-	--ifm-color-primary-lightest: color-mix(in oklch, var(--sg-link), white 30%);
-	--ifm-color-primary-contrast-background: var(--sg-selection-muted);
-	--ifm-color-primary-contrast-foreground: var(--sg-link);
-	--ifm-background-color: var(--sg-background);
-	--ifm-background-surface-color: var(--sg-surface);
-	--ifm-font-color-base: var(--sg-foreground);
-	--ifm-color-content: var(--sg-foreground);
-	--ifm-color-content-secondary: var(--sg-muted-foreground);
-	--ifm-color-emphasis-100: var(--sg-muted);
-	--ifm-color-emphasis-200: var(--sg-border);
-	--ifm-color-emphasis-300: var(--sg-border);
-	--ifm-color-emphasis-400: var(--sg-input);
-	--ifm-color-emphasis-500: var(--sg-input);
-	--ifm-color-emphasis-600: var(--sg-muted-foreground);
-	--ifm-color-emphasis-700: var(--sg-muted-foreground);
-	--ifm-color-emphasis-800: var(--sg-foreground);
-	--ifm-color-emphasis-900: var(--sg-foreground);
-	--ifm-navbar-background-color: var(--sg-surface);
-	--ifm-navbar-link-color: var(--sg-foreground);
-	--ifm-navbar-link-hover-color: var(--sg-link);
-	--ifm-menu-color: var(--sg-muted-foreground);
-	--ifm-menu-color-active: var(--sg-link);
-	--ifm-menu-color-background-active: var(--sg-selection-muted);
-	--ifm-menu-color-background-hover: var(--sg-muted);
-	--ifm-breadcrumb-color-active: var(--sg-link);
-	--ifm-breadcrumb-item-background-active: var(--sg-selection-muted);
-	--ifm-code-background: var(--sg-muted);
-	--ifm-pre-background: var(--sg-code-background);
-	--ifm-hr-background-color: var(--sg-border);
-	--ifm-table-border-color: var(--sg-border);
-	--ifm-table-stripe-background: var(--sg-muted);
-	--ifm-toc-border-color: var(--sg-border);
-	--ifm-font-family-base: var(--sg-font-sans);
-	--ifm-heading-font-family: var(--sg-font-sans);
-	--ifm-global-radius: var(--sg-radius);
-	--ifm-button-border-radius: var(--sg-radius);
-	--ifm-card-border-radius: var(--sg-radius);
-	--ifm-code-border-radius: var(--sg-radius);
-	--ifm-font-family-monospace: ui-monospace, 'SF Mono', 'Cascadia Code', Menlo, Consolas, monospace;
-	--ifm-code-font-size: 90%;
-}
-
-html[data-theme='dark'] {
-	--ifm-navbar-background-color: var(--sg-background);
-}
-
-.theme-doc-sidebar-container {
-	background-color: var(--sg-sidebar);
-}
-
-.footer.footer--dark {
-	--ifm-footer-background-color: var(--sg-surface);
-	--ifm-footer-color: var(--sg-foreground);
-	--ifm-footer-title-color: var(--sg-foreground);
-	--ifm-footer-link-color: var(--sg-muted-foreground);
-	--ifm-footer-link-hover-color: var(--sg-link);
-	border-top: 1px solid var(--sg-border);
-}
-
-.button.button--primary {
-	--ifm-button-background-color: var(--sg-action);
-	--ifm-button-border-color: var(--sg-action);
-	--ifm-button-color: var(--sg-action-foreground);
-}
-
-.button.button--primary:hover {
-	--ifm-button-background-color: var(--sg-action-hover);
-	--ifm-button-border-color: var(--sg-action-hover);
-	color: var(--sg-action-foreground);
-}
-
-:focus-visible {
-	outline: 2px solid var(--sg-focus);
-	outline-offset: 2px;
+	--background: var(--sg-background);
+	--foreground: var(--sg-foreground);
+	--card: var(--sg-card);
+	--muted: var(--sg-muted);
+	--muted-foreground: var(--sg-muted-foreground);
+	--border: var(--sg-border);
+	--input: var(--sg-input);
+	--ring: var(--sg-ring);
+	--primary: var(--sg-primary);
+	--primary-foreground: var(--sg-primary-foreground);
+	--radius: var(--sg-radius);
+	--font-sans: var(--sg-font-sans);
+	--font-mono: var(--sg-font-mono);
 }

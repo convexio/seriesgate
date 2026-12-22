@@ -1,0 +1,45 @@
+/* Seriesgate brand palette: signal vermilion & charcoal OKLCH tokens.
+ * Verified against WCAG 2.2 AA (4.5:1 text, 3.0:1 UI marks) in light and dark themes. */
+:root {
+  --sg-background: oklch(0.99 0.002 25);
+  --sg-foreground: oklch(0.17 0.012 25);
+  --sg-card: oklch(1 0 0);
+  --sg-card-foreground: oklch(0.17 0.012 25);
+  --sg-popover: oklch(1 0 0);
+  --sg-popover-foreground: oklch(0.17 0.012 25);
+  --sg-muted: oklch(0.96 0.004 25);
+  --sg-muted-foreground: oklch(0.45 0.015 25);
+  --sg-accent: oklch(0.955 0.01 25);
+  --sg-accent-foreground: oklch(0.2 0.015 25);
+  --sg-border: oklch(0.89 0.008 25);
+  --sg-input: oklch(0.55 0.015 25);
+  --sg-ring: oklch(0.54 0.18 26);
+  --sg-primary: oklch(0.5 0.18 26);
+  --sg-primary-foreground: oklch(0.99 0.004 25);
+  --sg-secondary: oklch(0.955 0.005 25);
+  --sg-secondary-foreground: oklch(0.2 0.015 25);
+  --sg-radius: 0.375rem;
+  --sg-font-sans: 'IBM Plex Sans Variable', ui-sans-serif, system-ui, sans-serif;
+  --sg-font-mono: ui-monospace, 'SF Mono', 'Cascadia Code', Menlo, Consolas, monospace;
+}
+
+.dark,
+html[data-theme='dark'] {
+  --sg-background: oklch(0.145 0.009 25);
+  --sg-foreground: oklch(0.965 0.004 25);
+  --sg-card: oklch(0.195 0.011 25);
+  --sg-card-foreground: oklch(0.965 0.004 25);
+  --sg-popover: oklch(0.195 0.011 25);
+  --sg-popover-foreground: oklch(0.965 0.004 25);
+  --sg-muted: oklch(0.255 0.012 25);
+  --sg-muted-foreground: oklch(0.75 0.012 25);
+  --sg-accent: oklch(0.26 0.015 25);
+  --sg-accent-foreground: oklch(0.965 0.004 25);
+  --sg-border: oklch(0.31 0.014 25);
+  --sg-input: oklch(0.58 0.016 25);
+  --sg-ring: oklch(0.72 0.16 26);
+  --sg-primary: oklch(0.69 0.17 26);
+  --sg-primary-foreground: oklch(0.15 0.014 25);
+  --sg-secondary: oklch(0.255 0.012 25);
+  --sg-secondary-foreground: oklch(0.965 0.004 25);
+}
