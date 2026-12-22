@@ -239,6 +239,7 @@ jobs:
                 --desc "Workload-aware Thanos/Prometheus query router, LDAP/OIDC LBAC proxy, and alert backfeed bridge" \
                 --homepage "https://github.com/convexio/seriesgate" \
                 --license "Apache-2.0" \
+                --completions \
                 --cask \
                 --require-darwin \
                 --require-linux \
