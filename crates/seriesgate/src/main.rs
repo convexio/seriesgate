@@ -1,9 +1,10 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use seriesgate::api::proxy_router;
 use seriesgate::explain::{ExplainRequest, explain_query, format_explain_text};
@@ -22,14 +23,35 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(name = "seriesgate", version, about = "Thanos query router, LDAP/OIDC LBAC proxy, and Grafana alert backfeed bridge")]
 struct Cli {
+    /// Global output format (`table` or `json`).
+    #[arg(short = 'o', long = "output", global = true, value_enum, default_value_t = CliOutput::Table)]
+    output: CliOutput,
     #[command(subcommand)]
     command: Command,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+enum CliOutput {
+    Table,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
 enum OutputFormat {
     Text,
     Json,
+}
+
+fn effective_output_format(global: CliOutput, format: OutputFormat) -> OutputFormat {
+    match (global, format) {
+        (CliOutput::Json, _) | (_, OutputFormat::Json) => OutputFormat::Json,
+        (CliOutput::Table, OutputFormat::Text) => OutputFormat::Text,
+    }
+}
+
+fn write_completions(shell: clap_complete::Shell, out: &mut impl Write) {
+    let mut cmd = Cli::command();
+    clap_complete::generate(shell, &mut cmd, "seriesgate", out);
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -134,6 +156,11 @@ enum Command {
         #[arg(long, value_enum, default_value_t = ServeMode::Proxy)]
         mode: ServeMode,
     },
+    /// Generate shell completions.
+    Completions {
+        /// Target shell (`bash`, `zsh`, `fish`, `powershell`, `elvish`).
+        shell: clap_complete::Shell,
+    },
 }
 
 #[derive(Serialize)]
@@ -151,12 +178,16 @@ struct CheckSummary {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Command::CheckConfig { config, resolve_secrets, format } => run_check_config(&config, resolve_secrets, format),
+        Command::CheckConfig { config, resolve_secrets, format } => run_check_config(&config, resolve_secrets, effective_output_format(cli.output, format)),
         Command::Explain { config, caller, groups, folder, endpoint, query, start, end, step, lookback_delta, now, format } => {
             let req = ExplainRequest { caller: caller.into(), groups, folder, endpoint: endpoint.into(), query, start, end, step, lookback_delta, now };
-            run_explain(&config, &req, format)
+            run_explain(&config, &req, effective_output_format(cli.output, format))
         }
         Command::Serve { config, mode } => run_serve(config, mode),
+        Command::Completions { shell } => {
+            write_completions(shell, &mut std::io::stdout());
+            ExitCode::SUCCESS
+        }
     }
 }
 
@@ -524,5 +555,76 @@ async fn run_remote_poll(client: &RemoteClient, state: &AppState) {
             state.metrics.inc_remote_poll("error");
             warn!(error = %error, "remote configuration poll failed; retaining last-known-good configuration");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completions_fish_contains_seriesgate_command() {
+        let cli = Cli::try_parse_from(["seriesgate", "completions", "fish"]).expect("parse completions fish");
+        let Command::Completions { shell } = cli.command else {
+            panic!("expected completions subcommand");
+        };
+        assert_eq!(shell, clap_complete::Shell::Fish);
+
+        let mut buf = Vec::new();
+        write_completions(shell, &mut buf);
+        let script = String::from_utf8(buf).expect("valid utf-8 completion script");
+        assert!(script.contains("complete -c seriesgate"), "expected fish completion script for seriesgate, got:\n{script}");
+    }
+
+    #[test]
+    fn global_output_json_applies_to_check_config() {
+        for args in [
+            vec!["seriesgate", "-o", "json", "check-config", "-c", "seriesgate.toml"],
+            vec!["seriesgate", "check-config", "-c", "seriesgate.toml", "-o", "json"],
+            vec!["seriesgate", "check-config", "-c", "seriesgate.toml", "--output", "json"],
+        ] {
+            let cli = Cli::try_parse_from(args).expect("parse check-config with -o json");
+            assert_eq!(cli.output, CliOutput::Json);
+            let Command::CheckConfig { format, .. } = cli.command else {
+                panic!("expected check-config subcommand");
+            };
+            assert_eq!(effective_output_format(cli.output, format), OutputFormat::Json);
+        }
+
+        let cli = Cli::try_parse_from(["seriesgate", "check-config", "-c", "seriesgate.toml", "--format", "json"]).expect("parse check-config --format json");
+        assert_eq!(cli.output, CliOutput::Table);
+        let Command::CheckConfig { format, .. } = cli.command else {
+            panic!("expected check-config subcommand");
+        };
+        assert_eq!(effective_output_format(cli.output, format), OutputFormat::Json);
+
+        let cli = Cli::try_parse_from(["seriesgate", "check-config", "-c", "seriesgate.toml"]).expect("parse check-config default");
+        let Command::CheckConfig { format, .. } = cli.command else {
+            panic!("expected check-config subcommand");
+        };
+        assert_eq!(effective_output_format(cli.output, format), OutputFormat::Text);
+    }
+
+    #[test]
+    fn global_output_json_applies_to_explain() {
+        for args in [
+            vec!["seriesgate", "-o", "json", "explain", "-c", "seriesgate.toml", "-q", "up"],
+            vec!["seriesgate", "explain", "-c", "seriesgate.toml", "-q", "up", "-o", "json"],
+            vec!["seriesgate", "explain", "-c", "seriesgate.toml", "-q", "up", "--output", "json"],
+        ] {
+            let cli = Cli::try_parse_from(args).expect("parse explain with -o json");
+            assert_eq!(cli.output, CliOutput::Json);
+            let Command::Explain { format, .. } = cli.command else {
+                panic!("expected explain subcommand");
+            };
+            assert_eq!(effective_output_format(cli.output, format), OutputFormat::Json);
+        }
+
+        let cli = Cli::try_parse_from(["seriesgate", "explain", "-c", "seriesgate.toml", "-q", "up", "--format", "json"]).expect("parse explain --format json");
+        assert_eq!(cli.output, CliOutput::Table);
+        let Command::Explain { format, .. } = cli.command else {
+            panic!("expected explain subcommand");
+        };
+        assert_eq!(effective_output_format(cli.output, format), OutputFormat::Json);
     }
 }

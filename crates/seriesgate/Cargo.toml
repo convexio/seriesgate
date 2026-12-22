@@ -11,6 +11,7 @@ arc-swap.workspace = true
 axum.workspace = true
 bytes.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
 http.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
