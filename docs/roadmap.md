@@ -12,7 +12,7 @@ Seriesgate is organized as a focused Rust workspace with clear separation betwee
 | `seriesgate-backfeed` | Snappy/zstd `prompb.WriteRequest` decoder/encoder (`prost` + `snap`), write authz & metric allowlist, label hygiene, tenant batch partitioning, HA Grafana `replica_stamp` & `coalesce` dedup, bit-exact `StaleNaN` preservation, optional synthetic `ALERTS_FOR_STATE` derivation, Thanos Receive forwarder. |
 | `seriesgate-remote` | Open HTTP pull config client (`If-None-Match` / SHA-256), atomic validation & rollback-safe `ArcSwap` hot reload, local disk cache for offline continuity, verified rollback by conditional pull, periodic JSON heartbeat reporter. |
 | `seriesgate-storeapi` | Zero-`protoc` HTTP/2 gRPC Thanos StoreAPI LBAC filter (`--mode store-filter` or co-hosted `[store_filter]`) enforcing arbitrary multi-dimensional DNF policies on `Series`, `LabelNames`, and `LabelValues` streams with end-to-end TLS/mTLS & live cert hot-reload. |
-| `seriesgate` | Main binary (`serve`, `check-config`, `explain`), default-deny `axum`/`hyper` HTTP/HTTPS proxy, split request execution and matrix stitching (`[split]`), W3C `traceparent` propagation, self-metrics (`/metrics`), `/healthz` & `/readyz`, SIGHUP hot-reload. |
+| `seriesgate` | Main binary (`serve`, `check-config`, `explain`, `completions`), default-deny `axum`/`hyper` HTTP/HTTPS proxy, split request execution and matrix stitching (`[split]`), W3C `traceparent` propagation, self-metrics (`/metrics`), `/healthz` & `/readyz`, SIGHUP hot-reload. |
 
 ---
 
@@ -42,16 +42,16 @@ Seriesgate is organized as a focused Rust workspace with clear separation betwee
 - [x] Optional Thanos StoreAPI HTTP/2 gRPC LBAC filter (`seriesgate-storeapi`, `--mode store-filter` / `[store_filter]`) for arbitrary multi-dimensional DNF policies.
 - [x] Multi-arch (`linux/amd64`, `linux/arm64`) GitHub release pipeline with Cosign keyless OCI signing, Helm OCI charts, SPDX SBOMs, and SHA-256 checksums.
 
----
-
-## 3. Upcoming Releases (`v0.5.0` → `v1.0.0` GA)
-
-### `v0.5.0` — PQC TLS, Helm Parity, Synthetic `ALERTS_FOR_STATE` & Operator Guides *(In Progress)*
+### `v0.5.0` — PQC TLS, Helm Parity, Synthetic `ALERTS_FOR_STATE` & Operator Guides *(Shipped)*
 - [x] Post-quantum hybrid TLS 1.3 key exchange (`X25519MLKEM768` preferred via `rustls` + `aws-lc-rs`), zero-downtime live TLS certificate/key/client-CA hot-reload (`reload_interval` + SIGHUP), and end-to-end StoreAPI inbound/upstream TLS & mTLS.
 - [x] Helm chart v0.5.0 parity (`mode`, `tls`, `storeFilter`, `remoteConfig` writable `emptyDir` cache, `NetworkPolicy`, `PrometheusRule`) and bundled Grafana overview dashboard (`dashboards/seriesgate-overview.json`).
 - [x] Synthetic `ALERTS_FOR_STATE` derivation in `seriesgate-backfeed` (`synthesize_alerts_for_state`, monotonic first-seen timestamp tracking with `StaleNaN` reset).
 - [x] Expanded adversarial PromQL property tests and StoreAPI gRPC framing/malformed-protobuf robustness tests.
 - [x] Comprehensive public operator guides ([getting-started.md](getting-started.md), [rbac-cookbook.md](rbac-cookbook.md), [backfeed-guide.md](backfeed-guide.md), [deployment-topologies.md](deployment-topologies.md)).
+
+---
+
+## 3. Upcoming Releases
 
 ### `v1.0.0` — General Availability (GA)
 - [ ] Frozen `v1` configuration schema and stable open remote-config HTTP contract with backwards-compatibility guarantees.

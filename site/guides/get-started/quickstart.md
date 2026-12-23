@@ -11,17 +11,11 @@ pools and connect Grafana in a few minutes.
 
 ## 1. Install via Helm OCI (Kubernetes)
 
-Every tagged release publishes multi-arch (`linux/amd64`, `linux/arm64`)
-non-root distroless OCI images and Helm OCI charts to GitHub Container Registry,
-signed with Sigstore Cosign keyless signatures.
-
-Verify the Helm chart signature before installing:
+The Helm chart deploys a non-root distroless image for `linux/amd64` or
+`linux/arm64`. Check the chart and application versions before installing.
 
 ```sh
-cosign verify \
-  --certificate-identity-regexp '^https://github\.com/convexio/seriesgate/\.github/workflows/release\.yml@refs/tags/v' \
-  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-  ghcr.io/convexio/charts/seriesgate:0.5.2
+helm show chart oci://ghcr.io/convexio/charts/seriesgate --version 0.5.2
 ```
 
 Create a minimal `values.yaml` with operational and analytical Thanos pools:
@@ -79,6 +73,7 @@ Install the chart into your `monitoring` namespace:
 
 ```sh
 helm upgrade --install seriesgate oci://ghcr.io/convexio/charts/seriesgate \
+  --version 0.5.2 \
   --namespace monitoring --create-namespace \
   -f values.yaml
 ```
@@ -120,6 +115,7 @@ seriesgate -o json explain \
 seriesgate completions zsh > _seriesgate
 
 # 5. Start the proxy and self-metrics server
+# Set the endpoints, credentials, and CA file paths for your deployment first.
 seriesgate serve --config examples/seriesgate.toml
 ```
 
@@ -162,5 +158,5 @@ reload status.
   isolate operational dashboards from long-range S3 queries.
 - Review the [LDAP/OIDC LBAC & StoreAPI Guide](/security/lbac-and-storeapi) for
   multi-team access control.
-- See the [Reference Getting Started Guide](/reference/getting-started) for
-  full Cosign commands and Docker Compose E2E verification.
+- Follow the [Cosign instructions](/reference/getting-started#verify-the-oci-container-image)
+  to verify the container image signature.
