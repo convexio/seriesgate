@@ -1,7 +1,7 @@
 ---
 id: quickstart
 title: Quickstart
-description: Install Seriesgate via Helm OCI or standalone binary, validate configuration offline, simulate policies, and connect Grafana.
+description: Install Seriesgate via Helm OCI or standalone binary, start the proxy, and connect Grafana.
 ---
 
 # Quickstart
@@ -23,30 +23,24 @@ Choose one deployment method.
 - **Standalone** — Download the binary from
   [GitHub Releases](https://github.com/convexio/seriesgate/releases) or build it
   from source. Follow the [standalone instructions](/reference/getting-started#3-quickstart-with-the-standalone-binary)
-  to validate your configuration and start the proxy.
+  to validate your configuration and check a routing decision.
 
 </Step>
 <Step>
 
-## Check a routing policy
+## Start the standalone proxy
 
-If you have the CLI on your `PATH`, try steps 3 and 4 of the standalone
-example from the repository root. They show how to inspect a routing decision
-for the [example configuration](https://github.com/convexio/seriesgate/blob/main/examples/seriesgate.toml)
-and generate Zsh completions.
+Set the endpoints, credentials and CA file paths in the
+[example configuration](https://github.com/convexio/seriesgate/blob/main/examples/seriesgate.toml)
+for your deployment. From the repository root, start the proxy and self-metrics
+server.
 
 ```sh
-# 3. Emit machine-readable JSON for CI policy gates
-seriesgate -o json explain \
-  --config examples/seriesgate.toml \
-  --caller alerting \
-  --folder "Billing" \
-  --endpoint query \
-  --query 'rate(http_requests_total[5m])'
-
-# 4. Generate shell completions (bash, zsh, fish, powershell, elvish)
-seriesgate completions zsh > _seriesgate
+seriesgate serve --config examples/seriesgate.toml
 ```
+
+See the [CLI reference](/reference/cli) for JSON output, exit codes and
+[shell completion setup](/reference/cli#completions).
 
 </Step>
 <Step>
@@ -54,13 +48,9 @@ seriesgate completions zsh > _seriesgate
 ## Connect Grafana
 
 Use the [Prometheus datasource example](/reference/getting-started#4-connect-grafana-to-seriesgate)
-to point Grafana at Seriesgate. Download the
-[overview dashboard](https://github.com/convexio/seriesgate/blob/main/dashboards/seriesgate-overview.json).
-
-Import `dashboards/seriesgate-overview.json` from the repository into Grafana to
-track request throughput, latency percentiles, pool dispatching, split queries,
-LBAC decisions, LDAP cache hits, Remote Write backfeed, and configuration/TLS
-reload status.
+to point Grafana at Seriesgate. Follow the
+[observability guide](/deployment/observability) to import the dashboard and
+check request latency, routing and access decisions.
 
 </Step>
 </Steps>

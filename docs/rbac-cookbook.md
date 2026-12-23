@@ -190,3 +190,7 @@ seriesgate explain \
   --query 'rate(http_requests_total[5m])' \
   --format json
 ```
+
+The global `seriesgate -o json explain …` form produces the same report as
+`explain --format json`. Either option selects JSON. See the [CLI reference](cli.md#explain)
+for the fields to check before accepting a routing decision.

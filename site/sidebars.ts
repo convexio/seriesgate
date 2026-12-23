@@ -25,7 +25,7 @@ const sidebars: SidebarsConfig = {
 			type: 'category',
 			label: 'Deployment',
 			collapsed: false,
-			items: ['deployment/helm-and-tls']
+			items: ['deployment/helm-and-tls', 'deployment/observability']
 		}
 	]
 };
