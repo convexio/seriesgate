@@ -247,3 +247,35 @@ jobs:
                 --git-email "ci@convexio.de"
               ;;
           esac
+
+  check-oci-token:
+    name: Check registry token
+    if: ${{ github.ref_type == 'tag' || inputs.version != '' }}
+    runs-on: ci-kata
+    outputs:
+      ready: ${{ steps.tok.outputs.ready }}
+    steps:
+      - name: Check whether PACKAGE_TOKEN is configured
+        id: tok
+        env:
+          PACKAGE_TOKEN: ${{ secrets.PACKAGE_TOKEN }}
+        run: |
+          if [ -n "${PACKAGE_TOKEN:-}" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "PACKAGE_TOKEN not configured; skipping docs OCI release promotion"
+          fi
+
+  promote-release-oci:
+    name: Promote verified docs OCI image to release tag
+    needs: [check-oci-token]
+    if: needs.check-oci-token.outputs.ready == 'true'
+    uses: ops/ci-kit/.forgejo/workflows/promote-release.yaml@v1
+    secrets: inherit
+    with:
+      images: convexio/seriesgate-docs
+      registry_username: seriesgate-packages
+      project_label: seriesgate
+      version: ${{ inputs.version }}
+      include_paths: applications/seriesgate/deploy/release.yaml

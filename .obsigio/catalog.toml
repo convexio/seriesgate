@@ -15,8 +15,25 @@ skills = [
   "convexio-docs",
   "convexio-brand",
   "convexio-legacy-cleanup",
+  "convexio-release",
   "forgejo-ci",
 ]
+
+[release]
+strategy = "git_tag"
+artifact_kind = "forgejo_release"
+default_bump = "patch"
+release_tag_prefix = "v"
+oci_tag_strip_v = true
+cadence_soft_days = 14
+cadence_hard_days = 30
+min_warrant = "fix_or_feat"
+notes_mode = "changelog"
+version_files = ["Cargo.toml", "charts/seriesgate/Chart.yaml"]
+ops_app = "seriesgate"
+oci_images = ["convexio/seriesgate-docs"]
+channels = ["ghcr", "forgejo_oci", "forgejo_release", "github_release", "homebrew"]
+verify_command = "mise run check && bash scripts/check-public-hygiene.sh && sh scripts/chart-check --strict"
 
 [[modules]]
 slug = "proxy-core"
@@ -98,3 +115,15 @@ harness = "codex"
 agent_identity = "obsigio-arch"
 sandbox_profile = "obsigio-coding-kata"
 prompt_hint = "Follow `convexio-legacy-cleanup` to run a read-only audit for obsolete backwards-compatibility shims, legacy config/API aliases, dead code, stale feature flags, and unused helpers or scripts. Cross-check callers across read-only sibling repositories in `/workspace/.context/convexio/*` (and `/tmp/obsigio-ci-kit`) before recommending removal, emit `artifacts/legacy-cleanup-scorecard.json`, and file at most 3 deduped Forgejo issues labeled `agent:finding` + `needs-triage` (never `agent:ready` — human promotion required) without editing repository code."
+
+[[cadences]]
+slug = "weekly-release-readiness"
+title = "Biweekly release readiness check"
+discipline = "release-readiness"
+watermark = "quality_signal"
+soft_days = 14
+hard_days = 30
+harness = "codex"
+agent_identity = "obsigio-arch"
+sandbox_profile = "obsigio-coding-kata"
+prompt_hint = "Follow `convexio-release` Phase 0: run `convexio-release-preflight --since-last-tag --json` to assess whether a Seriesgate release is warranted based on user-facing features, fixes, or security advisories. Record a `quality_signal` (`release-readiness`) and either exit cleanly when only internal/chore commits exist or open/update a deduped `needs-triage` release-prep issue when warranted."
