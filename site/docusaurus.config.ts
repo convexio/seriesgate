@@ -9,7 +9,7 @@ import {
 	createMermaidThemeConfig,
 	LIGHT_CODE_COLORS
 } from '@ops/docs-kit/config';
-import { remarkDiagrams, remarkRepoLinks } from '@ops/docs-kit/plugins';
+import { remarkDiagrams, remarkRepoLinks, sortReleases } from "@ops/docs-kit/plugins";
 import { themes as prism } from 'prism-react-renderer';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -48,7 +48,23 @@ const config: Config = {
 						remarkRepoLinks({ docsDir: path.join(here, 'guides'), repoRoot, repoUrl })
 					]
 				},
-				blog: false,
+				blog: {
+					path: "releases",
+					routeBasePath: "releases",
+					blogTitle: "Release notes",
+					blogDescription: "Seriesgate features and fixes by version",
+					blogSidebarTitle: "Releases",
+					blogSidebarCount: "ALL",
+					showReadingTime: false,
+					onUntruncatedBlogPosts: "ignore",
+					processBlogPosts: sortReleases,
+					feedOptions: {
+						type: ["rss", "atom"],
+						title: "Seriesgate Release Notes",
+						description: "Features and fixes in each Seriesgate release",
+						xslt: true
+					}
+				},
 				theme: { customCss: './src/css/custom.css' }
 			} satisfies Preset.Options
 		]
@@ -80,9 +96,14 @@ const config: Config = {
 				docsRouteBasePath: ['/', 'reference'],
 				docsDir: ['guides', '../docs'],
 				docsPluginIdForPreferredVersion: 'default',
-				indexBlog: false,
+				indexBlog: true,
+				blogRouteBasePath: ["releases"],
+				blogDir: ["releases"],
 				explicitSearchResultPath: true,
-				searchContextByPaths: [{ label: 'Reference', path: 'reference' }],
+				searchContextByPaths: [
+					{ label: 'Reference', path: 'reference' },
+					{ label: "Releases", path: "releases" }
+				],
 				highlightSearchTermsOnTargetPage: true
 			}
 		]
@@ -96,6 +117,7 @@ const config: Config = {
 			items: [
 				{ type: 'docSidebar', sidebarId: 'guides', position: 'left', label: 'Guides' },
 				{ type: 'docSidebar', sidebarId: 'reference', docsPluginId: 'reference', position: 'left', label: 'Reference' },
+				{ to: "/releases", label: "Releases", position: "right" },
 				{ href: 'https://www.seriesgate.dev/', label: 'Website', position: 'right' },
 				{ href: 'https://github.com/convexio/seriesgate', label: 'GitHub', position: 'right' }
 			]
@@ -120,7 +142,8 @@ const config: Config = {
 						{ label: 'Alert Backfeed', to: '/backfeed/grafana-alerts' },
 						{ label: 'Adaptive Metrics', to: '/adaptive/metrics-and-strataplane' },
 						{ label: 'Helm & PQC TLS', to: '/deployment/helm-and-tls' },
-						{ label: 'Architecture Spec', to: '/reference/architecture' }
+						{ label: 'Architecture Spec', to: '/reference/architecture' },
+						{ label: "Release notes", to: "/releases" }
 					]
 				}
 			]

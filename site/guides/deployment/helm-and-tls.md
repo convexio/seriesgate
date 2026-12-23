@@ -99,6 +99,9 @@ prometheusRule:
   enabled: true
 ```
 
+See the [Helm values reference](/reference/chart) for all defaults and how
+to supply the TOML file from an existing Secret.
+
 ## 4. Offline Chart Validation
 
 Run the [chart check script](https://github.com/convexio/seriesgate/blob/main/scripts/chart-check)
@@ -109,6 +112,5 @@ before rolling out changes.
 scripts/chart-check --strict
 ```
 
-Import `dashboards/seriesgate-overview.json` into Grafana to monitor deployed
-instances. The dashboard groups 18 panels under 5 row headers. Seriesgate also
-exposes `/healthz`, `/readyz`, and `/metrics` on port `9091`.
+Use the [observability guide](/deployment/observability) to check the metrics
+scrape, interpret the Grafana panels and investigate chart alerts.
