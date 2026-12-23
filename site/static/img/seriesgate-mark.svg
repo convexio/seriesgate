@@ -1,5 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
-  <rect width="32" height="32" rx="6" fill="#2A1917"/>
-  <path d="M6 16H14M14 16L24 9.5M14 16H25M14 16L24 22.5" stroke="#F47961" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="14" cy="16" r="3" fill="#FFF2EE"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="28 28 200 200" width="200" height="200" role="img" aria-label="Seriesgate"><title>Seriesgate</title><path d="M108 28H88A60 60 0 0 0 88 148H168A20 20 0 0 1 168 188H68L28 228H168A60 60 0 0 0 168 108H88A20 20 0 0 1 88 68H108Z" fill="#140d0d"/><path d="M128 28H228V48H168L188 68H228V88H168L148 68H128Z" fill="#b32325"/></svg>
