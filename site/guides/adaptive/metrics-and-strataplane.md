@@ -39,9 +39,9 @@ quarantine_metrics = ["unused_debug_bucket_total"]
 
 ## 2. Ingest Adaptive Aggregator (`[aggregator]`)
 
-The built-in Rust adaptive aggregator accepts Snappy or zstd Prometheus Remote
-Write batches on `POST /api/v1/aggregate/write` (or a dedicated `[aggregator].listen`
-socket), applies ordered first-match rules, and flushes to Thanos Receive:
+Seriesgate accepts Snappy or zstd Prometheus Remote Write batches on
+`POST /api/v1/aggregate/write` or a dedicated `[aggregator].listen` socket.
+It applies the first matching rule and flushes to Thanos Receive.
 
 ```toml
 [aggregator]
@@ -112,10 +112,10 @@ When `url` ends with `/config`, Seriesgate automatically derives three endpoints
 unless explicitly overridden or disabled (`disable_heartbeat`, `disable_usage`):
 
 1. **`GET .../config`** — Conditional pull using `If-None-Match` and lowercase
-   SHA-256 digest comparison. Every fetched TOML document is validated in memory
-   by `seriesgate-core` before swapping atomically via `ArcSwap` and writing
-   `last-good.toml` + `last-good.sha256` to `cache_dir`. Invalid configs never
-   disrupt live traffic and preserve the last-known-good runtime state.
+   SHA-256 digest comparison. Seriesgate [validates each update](/reference/architecture#5-standalone-operation-vs-remote-management-protocol)
+   before applying it as a single change and saving `last-good.toml` and
+   `last-good.sha256` in `cache_dir`. If validation fails, the previous
+   configuration stays active.
 2. **`POST .../heartbeat`** — Reports `applied_hash`, `desired_hash`, health
    status (`healthy`, `reload_failed`, `degraded`), `last_error` diagnostics
    (with byte offsets and zero credential leakage), and bounded traffic counters

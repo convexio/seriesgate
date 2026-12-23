@@ -4,9 +4,11 @@
   "version": "0.1.0",
   "scripts": {
     "start": "docusaurus start",
+    "diagrams": "node diagrams/build.mjs",
+    "check:diagrams": "node diagrams/build.mjs --check",
     "build": "docusaurus build",
     "serve": "docusaurus serve",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "npm run check:diagrams && tsc --noEmit"
   },
   "devDependencies": {
     "@docusaurus/module-type-aliases": "3.10.2",

@@ -14,16 +14,7 @@ filter) to isolate query workloads, enforce fail-closed label-based access
 control, bridge Grafana alert and recording-rule writes into Thanos Receive, and
 meter or aggregate metrics on the ingest and query paths.
 
-```mermaid
-flowchart LR
-  Grafana["Grafana (Interactive & Unified Alerting)"] --> SG["Seriesgate Proxy"]
-  SG -->|"Recent / Raw"| Ops["Operational Thanos QFE + Query"]
-  SG -->|"FromAlert=true"| Alert["Alerting Thanos QFE + Query"]
-  SG -->|"Long-range / S3"| Ana["Analytical Thanos QFE + Query"]
-  SG -->|"POST /api/v1/write or /push"| Recv["Thanos Receive"]
-  IdP["LDAP / OIDC"] -. "Groups" .-> SG
-  CP["Remote Config Server (optional)"] -. "Pull Config + Heartbeat + Usage" .-> SG
-```
+<Diagram id="overview" />
 
 ## Core capabilities
 
@@ -58,24 +49,14 @@ flowchart LR
 
 ## Where to start
 
-- [Quickstart](/get-started/quickstart) — Install via Helm OCI or standalone
-  binary, validate configs offline, simulate policies with `seriesgate explain`,
-  and connect Grafana.
-- [Query-Tier Routing & Range Splitting](/routing/query-tiers) — AST effective
-  time windows, pool classification rules, `[split]` hot/cold stitching, and
-  query guardrails.
-- [LDAP/OIDC LBAC & StoreAPI gRPC Filter](/security/lbac-and-storeapi) —
-  Identity verification, directory recipes, exact DNF algebra, QFE cache
-  isolation, and `--mode store-filter`.
-- [Grafana Alert & Recording-Rule Backfeed](/backfeed/grafana-alerts) — Route
-  `GRAFANA_ALERTS`, synthetic `ALERTS_FOR_STATE`, and recording rules directly
-  to Thanos Receive.
-- [Adaptive Metrics & Strataplane Integration](/adaptive/metrics-and-strataplane)
-  — PromQL demand metering, ingest aggregation/quarantine rules, and the open
-  remote-configuration protocol.
-- [Helm & Post-Quantum TLS Deployment](/deployment/helm-and-tls) — Choosing a
-  topology, `X25519MLKEM768` hybrid TLS 1.3, zero-downtime `cert-manager` live
-  reload, and hardened Kubernetes Helm values.
+<Cards>
+<Card href="/get-started/quickstart" title="Quickstart">Install Seriesgate, check a routing policy and connect Grafana.</Card>
+<Card href="/routing/query-tiers" title="Query tiers">Route queries by time range and split requests across hot and cold pools.</Card>
+<Card href="/security/lbac-and-storeapi" title="LBAC and StoreAPI">Use LDAP or OIDC groups to limit which series each team can query.</Card>
+<Card href="/backfeed/grafana-alerts" title="Grafana backfeed">Send alert history and recording rules to Thanos Receive.</Card>
+<Card href="/adaptive/metrics-and-strataplane" title="Adaptive Metrics">Measure query demand and manage ingest rules locally or with Strataplane.</Card>
+<Card href="/deployment/helm-and-tls" title="Helm and TLS">Choose a deployment topology and rotate TLS certificates with cert-manager.</Card>
+</Cards>
 
 For complete specifications and benchmark measurements, browse the
 [Reference documentation](/reference/architecture).

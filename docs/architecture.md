@@ -50,6 +50,9 @@ flowchart LR
   RW -->|"Snappy PRW + X-Scope-OrgID"| Recv
 
   CP -. "Pull Config + Secrets + Heartbeat" .-> SG
+
+  class AuthN,IdP,Policy,Router,RW product
+  class GUI,GAlert,GHist,QFEOps,QFEAlert,QFEAna,Recv,CP external
 ```
 
 ---

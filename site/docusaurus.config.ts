@@ -9,13 +9,14 @@ import {
 	createMermaidThemeConfig,
 	LIGHT_CODE_COLORS
 } from '@ops/docs-kit/config';
-import { remarkRepoLinks } from '@ops/docs-kit/plugins';
+import { remarkDiagrams, remarkRepoLinks } from '@ops/docs-kit/plugins';
 import { themes as prism } from 'prism-react-renderer';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '..');
 const siteUrl = (process.env.SERIESGATE_SITE_URL ?? 'https://docs.seriesgate.dev').replace(/\/+$/, '');
 const repoUrl = process.env.SERIESGATE_REPO_URL ?? 'https://github.com/convexio/seriesgate';
+const diagrams = remarkDiagrams({ diagramsDir: path.join(repoRoot, 'docs', 'diagrams') });
 
 const config: Config = {
 	title: 'Seriesgate',
@@ -41,7 +42,11 @@ const config: Config = {
 				docs: {
 					path: 'guides',
 					routeBasePath: '/',
-					sidebarPath: './sidebars.ts'
+					sidebarPath: './sidebars.ts',
+					beforeDefaultRemarkPlugins: [
+						diagrams,
+						remarkRepoLinks({ docsDir: path.join(here, 'guides'), repoRoot, repoUrl })
+					]
 				},
 				blog: false,
 				theme: { customCss: './src/css/custom.css' }
@@ -59,11 +64,8 @@ const config: Config = {
 				include: ['**/*.md'],
 				exclude: ['dev/**'],
 				beforeDefaultRemarkPlugins: [
-					remarkRepoLinks({
-						docsDir: path.join(repoRoot, 'docs'),
-						repoRoot,
-						repoUrl
-					})
+					diagrams,
+					remarkRepoLinks({ docsDir: path.join(repoRoot, 'docs'), repoRoot, repoUrl })
 				]
 			}
 		]

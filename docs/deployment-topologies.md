@@ -8,14 +8,7 @@ Seriesgate supports three progressive deployment topologies depending on your Th
 
 Best fit when your analytical Thanos Query Frontend already fans out to both Receive and Store Gateway, and user policies are single-scope or compressible to a single label dimension (or narrowable by dashboard variables).
 
-```mermaid
-flowchart LR
-  Grafana["Grafana"] -->|"HTTPS (PQC mTLS)"| SG["Seriesgate (--mode proxy)"]
-  SG -->|"Alerting"| Alert["Thanos QFE (Alerting)"]
-  SG -->|"Recent / Raw"| Ops["Thanos QFE (Operational)"]
-  SG -->|"Long-range / S3"| Ana["Thanos QFE (Analytical)"]
-  SG -->|"Remote Write"| Recv["Thanos Receive"]
-```
+![Seriesgate routes Grafana queries to three Thanos pools and writes to Receive.](diagrams/http-proxy.svg)
 
 - Single `seriesgate serve --config /etc/seriesgate/config.toml --mode proxy` deployment.
 - Sub-millisecond PromQL AST rewriting and `THANOS-TENANT: lbac-<16hex>` cache isolation.
@@ -25,6 +18,8 @@ flowchart LR
 ## 2. HTTP Proxy + Cross-Tier Range-Query Splitting (`[split]`)
 
 Best fit when your **operational** Thanos pool connects **only** to Receive ingesters (e.g. last 24h–9d raw data) and your **analytical** pool connects **only** to Store Gateways / Compactor blocks in object storage (older than `boundary_age`) so heavy historical queries can never impact live ingestion.
+
+![Seriesgate splits a range query across hot and cold pools and stitches the results.](diagrams/range-split.svg)
 
 ```toml
 [split]
@@ -46,11 +41,7 @@ When a `/api/v1/query_range` spans `now - boundary_age`:
 
 Best fit when users hold **arbitrary multi-dimensional orthogonal policies** (e.g. `(env="prod", app="billing") OR (env="dev", app="payments")`) and run complex cross-scope aggregations (`sum(rate(http_requests_total[5m]))`) without narrowing selectors.
 
-```mermaid
-flowchart LR
-  TQ["Thanos Query"] -->|"HTTP/2 gRPC (PQC mTLS)"| SF["Seriesgate (--mode store-filter)"]
-  SF -->|"HTTP/2 gRPC (PQC mTLS)"| TS["Thanos Store Gateway / Receive"]
-```
+![Seriesgate filters StoreAPI requests between Thanos Query and Store Gateway or Receive.](diagrams/store-filter.svg)
 
 - Enforces arbitrary DNF policies directly on streaming `thanos.Store/Series` (both single and batched `SeriesResponse` frames, preserving opaque chunk bytes bit-for-bit untouched) and merges exact DNF unions for `LabelNames` and `LabelValues`.
 - Can run **co-hosted** inside `--mode proxy` (by setting `[store_filter].enabled = true`) or as a **dedicated Deployment** (`--mode store-filter`, with `mode: "store-filter"` and `storeFilter.enabled: true` in the Helm chart).
