@@ -2,6 +2,12 @@
 
 All notable changes to Seriesgate are documented in this file.
 
+## `v0.6.0` — 2026-12-23
+
+### Added
+- The [Seriesgate documentation site](https://docs.seriesgate.dev/) includes a quickstart, accessible routing diagrams, CLI and Helm references, and instructions for importing the Grafana dashboard.
+- With OCI publishing enabled, you can pin the `seriesgate-docs` image to the same version as your proxy, such as `0.6.0`.
+
 ## `v0.5.2` — 2026-12-22
 
 ### Added
