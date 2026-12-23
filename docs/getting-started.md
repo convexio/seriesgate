@@ -2,26 +2,28 @@
 
 Deploy Seriesgate in front of Thanos Query / Receive and connect Grafana in under 5 minutes.
 
-## 1. Verify Signed Release Artifacts (Optional, Recommended)
+## 1. Check Release Artifacts
 
-Every tagged release publishes multi-arch (`linux/amd64`, `linux/arm64`) non-root distroless OCI images, Helm charts, and static binaries to GitHub Container Registry and GitHub Releases, signed with Sigstore Cosign keyless signatures.
+GitHub Container Registry hosts the Helm chart and the non-root distroless image for `linux/amd64` and `linux/arm64`. The release workflow signs the image with Cosign.
 
 ### Verify the OCI Container Image
 
+The Git tag `v0.5.2` corresponds to the image tag `0.5.2`.
+
 ```sh
+workflow='https://github.com/convexio/seriesgate/.github/workflows/release.yml'
 cosign verify \
-  --certificate-identity-regexp '^https://github\.com/convexio/seriesgate/\.github/workflows/release\.yml@refs/tags/v' \
+  --certificate-identity "$workflow@refs/tags/v0.5.2" \
   --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-  ghcr.io/convexio/seriesgate:v0.4.0
+  ghcr.io/convexio/seriesgate:0.5.2
 ```
 
-### Verify the Helm OCI Chart
+### Inspect the Helm OCI Chart
+
+Check the chart and application versions for `ghcr.io/convexio/charts/seriesgate:0.5.2` before installing. The release workflow does not sign the chart.
 
 ```sh
-cosign verify \
-  --certificate-identity-regexp '^https://github\.com/convexio/seriesgate/\.github/workflows/release\.yml@refs/tags/v' \
-  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-  ghcr.io/convexio/charts/seriesgate:0.4.0
+helm show chart oci://ghcr.io/convexio/charts/seriesgate --version 0.5.2
 ```
 
 ---
@@ -83,6 +85,7 @@ Install the chart from GHCR OCI:
 
 ```sh
 helm upgrade --install seriesgate oci://ghcr.io/convexio/charts/seriesgate \
+  --version 0.5.2 \
   --namespace monitoring --create-namespace \
   -f values.yaml
 ```
@@ -101,11 +104,13 @@ Import `dashboards/seriesgate-overview.json` into Grafana to monitor request rat
 
 ## 3. Quickstart with the Standalone Binary
 
-Download the release tarball for your architecture (or build from source with `cargo build --release -p seriesgate`):
+Download the release tarball for your architecture or build from source with `cargo build --locked --release -p seriesgate`. Run these examples from the repository root with `seriesgate` on your `PATH`.
+
+Use the global `-o json` (or `--output json`) option for machine-readable output from `check-config` and `explain`. The `completions <shell>` command writes a completion script to standard output.
 
 ```sh
-# 1. Validate configuration and secret references offline
-seriesgate check-config --config examples/seriesgate.toml
+# 1. Validate TOML and resolve file:// and ${ENV_VAR} secret references
+seriesgate check-config --config examples/seriesgate.toml --resolve-secrets
 
 # 2. Dry-run LBAC policy evaluation, AST time-window analysis, and pool routing
 seriesgate explain \
@@ -114,7 +119,19 @@ seriesgate explain \
   --query 'rate(http_requests_total[30d])' \
   --start 1700000000 --end 1700003600 --step 60s --now 1700003600
 
-# 3. Start the proxy and metrics server
+# 3. Emit machine-readable JSON for CI policy gates
+seriesgate -o json explain \
+  --config examples/seriesgate.toml \
+  --caller alerting \
+  --folder "Billing" \
+  --endpoint query \
+  --query 'rate(http_requests_total[5m])'
+
+# 4. Generate shell completions (bash, zsh, fish, powershell, elvish)
+seriesgate completions zsh > _seriesgate
+
+# 5. Start the proxy and self-metrics server
+# Set the endpoints, credentials, and CA file paths for your deployment first.
 seriesgate serve --config examples/seriesgate.toml
 ```
 

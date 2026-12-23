@@ -108,6 +108,6 @@ before rolling out changes:
 scripts/chart-check --strict
 ```
 
-Monitor deployed instances with the bundled 23-panel Grafana dashboard
-(`dashboards/seriesgate-overview.json`) and built-in `/healthz`, `/readyz`, and
-`/metrics` endpoints on port `9091`.
+Import `dashboards/seriesgate-overview.json` into Grafana to monitor deployed
+instances. The dashboard groups 18 panels under 5 row headers. Seriesgate also
+exposes `/healthz`, `/readyz`, and `/metrics` on port `9091`.

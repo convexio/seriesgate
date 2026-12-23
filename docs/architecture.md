@@ -8,7 +8,7 @@ Seriesgate is a stateless, horizontally scalable Rust proxy that sits between **
 2. **Fine-grained Label-Based Access Control (LBAC / RBAC):** Enforces per-group access rules over Thanos tenants, metric names, and arbitrary label tuples backed by LDAP directories or OIDC JWT claims, while isolating Thanos Query Frontend caches against cross-group poisoning.
 3. **Grafana alert & recording-rule backfeeding:** Accepts Prometheus Remote Write (`POST /api/v1/write` and `POST /api/v1/push`) on the same datasource URL Grafana queries, enforces write authentication and metric allowlists, handles HA Grafana replica deduplication, and forwards series to **Thanos Receive** (`/api/v1/receive`) with tenant routing.
 
-Seriesgate runs standalone from local TOML/YAML configuration and also implements an open HTTP remote-configuration pull and heartbeat protocol so external control planes (such as Strataplane) can manage policies, secrets, and guarded rollouts.
+Seriesgate runs standalone from local TOML configuration and also implements an open HTTP remote-configuration pull and heartbeat protocol so external control planes (such as Strataplane) can manage policies, secrets, and guarded rollouts.
 
 ```mermaid
 flowchart LR
@@ -136,7 +136,8 @@ Seriesgate enforces policies without over-granting in two layers:
      - `1` clause remaining → inject matchers directly into the AST selector (always intersecting, never overwriting user matchers).
      - `>1` incompatible clauses remaining → safely rewrite where PromQL-distributive, or **fail closed** with an actionable `403` instructing the caller to narrow by the distinguishing label.
    - **Exact multi-clause metadata (`/api/v1/series`, `/api/v1/labels`, `/api/v1/label/:name/values`):** Distribute user `match[]` across every DNF clause via repeated `match[]` parameters (which Prometheus/Thanos evaluate with native OR semantics), falling back to bounded fan-out + deduplicated union when clause counts are large.
-2. **Optional Phase 3 Mode — Thanos StoreAPI gRPC Filter (`seriesgate --mode store-filter`):**
+2. **Optional Phase 3 Mode — Thanos StoreAPI gRPC Filter (`seriesgate serve --mode store-filter --config <path>`):**
+   - Set `enabled = true` in `[store_filter]` before starting the filter.
    - Sits between Thanos Query and Receive/Store Gateway implementing `thanos.Store` gRPC `Series`, `LabelNames`, and `LabelValues`.
    - Uses stock Thanos Query's native `THANOS-TENANT` HTTP-to-gRPC metadata propagation to pass a signed/hashed policy reference, enabling arbitrary multi-dimensional DNF enforcement inside complex `rate()` / `histogram_quantile()` expressions with zero Thanos fork.
 
@@ -178,7 +179,9 @@ Seriesgate bridges this directly on the same datasource URL:
 
 Seriesgate has zero hard dependency on any external control plane:
 
-- **Standalone mode:** Reads local TOML/YAML configuration, supports SIGHUP / file-watch atomic hot-reload, exposes `--check-config` for CI/GitOps validation, Prometheus `/metrics`, OTLP traces, and structured JSON audit logs.
+- **Standalone mode** uses a local TOML file. Validate it offline with `seriesgate check-config --config <path>`. On Unix, send `SIGHUP` to reload the file atomically. If validation fails, Seriesgate keeps the last valid configuration.
+  - Seriesgate exposes Prometheus metrics at `/metrics` and writes structured JSON audit logs.
+  - It propagates W3C Trace Context (`traceparent` and optional `tracestate`) to upstream services and includes the trace ID in audit logs.
 - **Remote-managed mode (open pull + heartbeat protocol):**
   - `GET <control_plane>/config` (`If-None-Match` / artifact SHA-256) polled every `15s–30s` with bearer token and/or mTLS authentication.
   - Fetched configuration is parsed and validated in memory by `seriesgate-core`; only valid configurations swap atomically into the live `Arc<RuntimeConfig>`.
