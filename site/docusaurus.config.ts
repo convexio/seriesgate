@@ -21,7 +21,7 @@ const diagrams = remarkDiagrams({ diagramsDir: path.join(repoRoot, 'docs', 'diag
 const config: Config = {
 	title: 'Seriesgate',
 	tagline: 'Workload-aware Thanos query router, LDAP/OIDC LBAC proxy, Grafana alert backfeed bridge, and Adaptive Metrics engine',
-	favicon: 'img/seriesgate-mark.svg',
+	favicon: 'img/seriesgate-favicon.svg',
 	url: siteUrl,
 	baseUrl: process.env.SERIESGATE_SITE_BASE ?? '/',
 	onBrokenLinks: 'throw',
@@ -109,11 +109,12 @@ const config: Config = {
 		]
 	],
 	themeConfig: {
+		image: 'img/seriesgate-app-icon-1024.png',
 		colorMode: { respectPrefersColorScheme: true },
 		tableOfContents: { minHeadingLevel: 2, maxHeadingLevel: 4 },
 		navbar: {
 			title: 'Seriesgate',
-			logo: { alt: '', src: 'img/seriesgate-mark.svg' },
+			logo: { alt: '', src: 'img/seriesgate-mark.svg', srcDark: 'img/seriesgate-mark-on-dark.svg' },
 			items: [
 				{ type: 'docSidebar', sidebarId: 'guides', position: 'left', label: 'Guides' },
 				{ type: 'docSidebar', sidebarId: 'reference', docsPluginId: 'reference', position: 'left', label: 'Reference' },
