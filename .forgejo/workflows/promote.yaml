@@ -35,7 +35,7 @@ jobs:
     name: Promote verified docs image
     needs: [check-token]
     if: needs.check-token.outputs.ready == 'true'
-    uses: ops/ci-kit/.forgejo/workflows/promote.yaml@main
+    uses: ops/ci-kit/.forgejo/workflows/promote.yaml@v1
     with:
       images: convexio/seriesgate-docs
       registry_username: seriesgate-packages
