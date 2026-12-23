@@ -117,6 +117,9 @@ StoreAPI filter between Thanos Query and Receive / Store Gateway:
 flowchart LR
   TQ["Thanos Query"] -->|"HTTP/2 gRPC (PQC mTLS)"| SF["Seriesgate (--mode store-filter)"]
   SF -->|"HTTP/2 gRPC (PQC mTLS)"| TS["Thanos Store Gateway / Receive"]
+
+  class SF product
+  class TQ,TS external
 ```
 
 ```toml

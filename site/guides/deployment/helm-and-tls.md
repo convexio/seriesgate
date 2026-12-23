@@ -6,9 +6,10 @@ description: Deploy Seriesgate on Kubernetes with hardened Helm values, post-qua
 
 # Helm & Post-Quantum TLS Deployment
 
-Seriesgate ships a non-root distroless container image (`65532:65532`), an
-official Helm chart (`charts/seriesgate/`), and native `rustls` / `aws-lc-rs`
-TLS 1.3 with post-quantum hybrid key exchange enabled by default.
+Deploy the non-root distroless image (`65532:65532`) with the
+[Seriesgate Helm chart](https://github.com/convexio/seriesgate/tree/main/charts/seriesgate).
+TLS 1.3 uses hybrid post-quantum key exchange by default. To authenticate
+callers with client certificates, see [caller identity verification](/reference/architecture#31-caller-identity-verification).
 
 ## 1. Choosing a Deployment Topology
 
@@ -23,9 +24,8 @@ topology diagrams and configuration snippets.
 
 ## 2. Post-Quantum Hybrid TLS (`X25519MLKEM768`)
 
-Seriesgate negotiates TLS 1.3 hybrid post-quantum key exchange
-(**`X25519MLKEM768`**) automatically with seamless fallback to classical
-`X25519` / `secp256r1` across every TLS surface:
+Seriesgate negotiates **`X25519MLKEM768`** with peers that support it and
+automatically falls back to `X25519` or `secp256r1` on these connections.
 
 - Inbound HTTP/HTTPS proxy (`[tls]`)
 - Inbound StoreAPI HTTP/2 gRPC listener (`[store_filter.tls]`, ALPN `h2`)
@@ -50,8 +50,8 @@ immediately on `SIGHUP`:
 - New connections immediately negotiate with the rotated server certificate,
   private key, and client CA bundle.
 - In-flight connections drain cleanly without resets.
-- Partial writes or invalid PEM files retain the last valid `TlsAcceptor` and
-  increment `seriesgate_tls_reloads_total{result="error"}`.
+- If a PEM file is incomplete or invalid, Seriesgate keeps the last valid
+  certificate, key and CA bundle and increments `seriesgate_tls_reloads_total{result="error"}`.
 
 ## 3. Production Helm Values
 
@@ -101,8 +101,9 @@ prometheusRule:
 
 ## 4. Offline Chart Validation
 
-Validate Helm templates, unit tests, and Kubernetes schema conformance offline
-before rolling out changes:
+Run the [chart check script](https://github.com/convexio/seriesgate/blob/main/scripts/chart-check)
+to validate Helm templates, run unit tests and check Kubernetes schemas offline
+before rolling out changes.
 
 ```sh
 scripts/chart-check --strict

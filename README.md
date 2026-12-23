@@ -19,6 +19,9 @@ flowchart LR
   SG -->|"POST /api/v1/write or /push"| Recv["Thanos Receive"]
   IdP["LDAP / OIDC"] -. "Groups" .-> SG
   CP["Remote Config Server (optional)"] -. "Pull Config + Heartbeat" .-> SG
+
+  class SG product
+  class Grafana,Ops,Alert,Ana,Recv,IdP,CP external
 ```
 
 ## Status

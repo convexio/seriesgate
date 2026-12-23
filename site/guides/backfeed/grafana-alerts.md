@@ -70,13 +70,13 @@ tenant = "grafana-alerts"
 
 ## 2. HA Grafana Deduplication
 
-When multiple Grafana replicas evaluate alerts concurrently, Seriesgate offers
-two deduplication modes:
+When multiple Grafana replicas evaluate alerts concurrently, choose one of two
+[deduplication modes](/reference/architecture#4-grafana-alert--recording-rule-backfeeding).
 
 | Mode | How it works | When to use |
 | :--- | :--- | :--- |
 | `replica_stamp` *(Recommended)* | Stamps `replica_label` (for example `rule_replica`) derived from `X-Seriesgate-Replica` or caller identity so Thanos Query deduplicates natively with `--query.replica-label=rule_replica`. | Stateless multi-pod Seriesgate deployments; avoids Thanos Receive `409 Conflict` storms. |
-| `coalesce` | Deduplicates `(series_fingerprint, quantized_ts, is_stale_nan)` in a bounded `moka` cache over `coalesce_window` and treats upstream `409 Conflict` as idempotent success. | Environments that cannot add a replica label to stored TSDB series. |
+| `coalesce` | Deduplicates `(series_fingerprint, quantized_ts, is_stale_nan)` in a bounded cache over `coalesce_window` and treats upstream `409 Conflict` as idempotent success. | Environments that cannot add a replica label to stored TSDB series. |
 
 In `coalesce` mode, `is_stale_nan` is part of the deduplication key so an alert
 resolution arriving inside the same window as a firing sample is never dropped.

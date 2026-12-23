@@ -1,0 +1,75 @@
+---
+id: quickstart
+title: Quickstart
+description: Install Seriesgate via Helm OCI or standalone binary, validate configuration offline, simulate policies, and connect Grafana.
+---
+
+# Quickstart
+
+Deploy Seriesgate in front of your Thanos Query Frontend and Thanos Receive
+pools and connect Grafana in a few minutes.
+
+<Steps>
+<Step>
+
+## Install Seriesgate
+
+Choose one deployment method.
+
+- **Kubernetes** — [Check the Helm OCI chart version](/reference/getting-started#inspect-the-helm-oci-chart).
+  In the [Helm example](/reference/getting-started#2-quickstart-on-kubernetes-helm-oci),
+  set the pool URLs in `values.yaml` to your Thanos endpoints, install the chart
+  and check readiness.
+- **Standalone** — Download the binary from
+  [GitHub Releases](https://github.com/convexio/seriesgate/releases) or build it
+  from source. Follow the [standalone instructions](/reference/getting-started#3-quickstart-with-the-standalone-binary)
+  to validate your configuration and start the proxy.
+
+</Step>
+<Step>
+
+## Check a routing policy
+
+If you have the CLI on your `PATH`, try steps 3 and 4 of the standalone
+example from the repository root. They show how to inspect a routing decision
+for the [example configuration](https://github.com/convexio/seriesgate/blob/main/examples/seriesgate.toml)
+and generate Zsh completions.
+
+```sh
+# 3. Emit machine-readable JSON for CI policy gates
+seriesgate -o json explain \
+  --config examples/seriesgate.toml \
+  --caller alerting \
+  --folder "Billing" \
+  --endpoint query \
+  --query 'rate(http_requests_total[5m])'
+
+# 4. Generate shell completions (bash, zsh, fish, powershell, elvish)
+seriesgate completions zsh > _seriesgate
+```
+
+</Step>
+<Step>
+
+## Connect Grafana
+
+Use the [Prometheus datasource example](/reference/getting-started#4-connect-grafana-to-seriesgate)
+to point Grafana at Seriesgate. Download the
+[overview dashboard](https://github.com/convexio/seriesgate/blob/main/dashboards/seriesgate-overview.json).
+
+Import `dashboards/seriesgate-overview.json` from the repository into Grafana to
+track request throughput, latency percentiles, pool dispatching, split queries,
+LBAC decisions, LDAP cache hits, Remote Write backfeed, and configuration/TLS
+reload status.
+
+</Step>
+</Steps>
+
+## Next steps
+
+- Configure [Query-Tier Routing & Range Splitting](/routing/query-tiers) to
+  isolate operational dashboards from long-range S3 queries.
+- Review the [LDAP/OIDC LBAC & StoreAPI Guide](/security/lbac-and-storeapi) for
+  multi-team access control.
+- Follow the [Cosign instructions](/reference/getting-started#verify-the-oci-container-image)
+  to verify the container image signature.
