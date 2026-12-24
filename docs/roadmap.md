@@ -49,6 +49,11 @@ Seriesgate is organized as a focused Rust workspace with clear separation betwee
 - [x] Expanded adversarial PromQL property tests and StoreAPI gRPC framing/malformed-protobuf robustness tests.
 - [x] Comprehensive public operator guides ([getting-started.md](getting-started.md), [rbac-cookbook.md](rbac-cookbook.md), [backfeed-guide.md](backfeed-guide.md), [deployment-topologies.md](deployment-topologies.md)).
 
+### `v0.5.1`–`v0.6.0` — Adaptive Aggregation, CLI Ergonomics & Docs Site *(Shipped)*
+- [x] PromQL demand metering (`[usage]`), adaptive Remote Write aggregation (`[aggregator]` at `POST /api/v1/aggregate/write`), and unified query planning across HTTP proxy and `seriesgate explain`.
+- [x] Cross-platform Linux/macOS CLI binaries with SHA-256 checksums, Homebrew tap updates, shell completions (`seriesgate completions`), and global `-o json` output.
+- [x] Public Docusaurus 3 documentation site (`https://docs.seriesgate.dev/`) with accessible routing diagrams, CLI/Helm references, Grafana dashboard import guides, and SemVer OCI release automation.
+
 ---
 
 ## 3. Upcoming Releases
