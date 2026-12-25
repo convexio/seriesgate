@@ -127,3 +127,16 @@ harness = "codex"
 agent_identity = "obsigio-arch"
 sandbox_profile = "obsigio-coding-kata"
 prompt_hint = "Follow `convexio-release` Phase 0: run `convexio-release-preflight --since-last-tag --json` to assess whether a Seriesgate release is warranted based on user-facing features, fixes, or security advisories. Record a `quality_signal` (`release-readiness`) and either exit cleanly when only internal/chore commits exist or open/update a deduped `needs-triage` release-prep issue when warranted."
+
+[[cadences]]
+slug = "docs-sync"
+title = "Biweekly docs & architecture sync"
+discipline = "docs-sync"
+watermark = "git_path_date"
+watermark_config = { path = "docs" }
+soft_days = 14
+hard_days = 28
+harness = "codex"
+agent_identity = "obsigio-docs"
+sandbox_profile = "obsigio-coding-kata"
+prompt_hint = "Verify docs/architecture.md, docs/cli.md, docs/chart.md, and docs/roadmap.md match the live codebase and recent releases without adding extra doc files (keep doc count minimal per AGENTS.md)."
