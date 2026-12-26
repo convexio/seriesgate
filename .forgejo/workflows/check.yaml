@@ -58,6 +58,12 @@ jobs:
     if: needs.plan.outputs.skip_check != 'true'
     uses: ops/ci-kit/.forgejo/workflows/secrets.yaml@v1
 
+  repo-check:
+    name: Repo Check
+    needs: [plan]
+    if: needs.plan.outputs.skip_check != 'true'
+    uses: ops/ci-kit/.forgejo/workflows/repo-check.yaml@v1
+
   rust-check:
     name: Rust Check (Linux)
     needs: [plan]
@@ -266,8 +272,8 @@ jobs:
 
   check:
     name: Check
-    needs: [plan, secrets, rust-check, helm-check, docs-check, docs-smoke, docs-image]
-    if: always() && needs.plan.result == 'success' && (needs.secrets.result == 'success' || needs.secrets.result == 'skipped') && (needs.rust-check.result == 'success' || needs.rust-check.result == 'skipped') && (needs.helm-check.result == 'success' || needs.helm-check.result == 'skipped') && (needs.docs-check.result == 'success' || needs.docs-check.result == 'skipped') && (needs.docs-smoke.result == 'success' || needs.docs-smoke.result == 'skipped') && (needs.docs-image.result == 'success' || needs.docs-image.result == 'skipped')
+    needs: [plan, secrets, rust-check, helm-check, docs-check, docs-smoke, docs-image, repo-check]
+    if: always() && needs.plan.result == 'success' && (needs.secrets.result == 'success' || needs.secrets.result == 'skipped') && (needs.repo-check.result == 'success' || needs.repo-check.result == 'skipped') && (needs.rust-check.result == 'success' || needs.rust-check.result == 'skipped') && (needs.helm-check.result == 'success' || needs.helm-check.result == 'skipped') && (needs.docs-check.result == 'success' || needs.docs-check.result == 'skipped') && (needs.docs-smoke.result == 'success' || needs.docs-smoke.result == 'skipped') && (needs.docs-image.result == 'success' || needs.docs-image.result == 'skipped')
     runs-on: ci-kata
     steps:
       - name: Record verified tree hint
