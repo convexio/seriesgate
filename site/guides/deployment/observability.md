@@ -15,7 +15,7 @@ to a pool, a directory lookup or a change in routing.
    With Prometheus Operator, set [`serviceMonitor.enabled`](/reference/chart#monitoring)
    to `true` and make sure Prometheus selects the ServiceMonitor.
    The same listener serves `/healthz` for liveness and `/readyz` for readiness.
-   Readiness checks whether a pool is configured, so check upstream errors separately.
+   Readiness checks the active serving mode (configured HTTP pools in proxy mode, an initialized StoreAPI listener in `--mode store-filter`, or both when co-hosted), so check upstream errors separately.
 2. Import [`dashboards/seriesgate-overview.json`](https://github.com/convexio/seriesgate/blob/v0.5.2/dashboards/seriesgate-overview.json)
    into Grafana. Set **Datasource** to the Prometheus instance scraping Seriesgate.
 3. Select **Namespace** and **Pod**. If the lists are empty, run a query through

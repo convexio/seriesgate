@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use arc_swap::{ArcSwap, Guard};
@@ -58,6 +59,30 @@ impl RuntimeState {
     }
 }
 
+/// Active serving topology configured at process startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServingMode {
+    /// HTTP/HTTPS Prometheus query proxy only (`--mode proxy` with `[store_filter]` disabled).
+    #[default]
+    Proxy,
+    /// HTTP/HTTPS proxy co-hosted with the Thanos StoreAPI gRPC filter (`--mode proxy` with `[store_filter].enabled = true`).
+    ProxyAndStoreFilter,
+    /// Dedicated Thanos StoreAPI gRPC filter only (`--mode store-filter`).
+    StoreFilter,
+}
+
+impl ServingMode {
+    /// Whether this serving topology requires configured HTTP upstream query pools.
+    pub const fn requires_http_pools(self) -> bool {
+        matches!(self, Self::Proxy | Self::ProxyAndStoreFilter)
+    }
+
+    /// Whether this serving topology requires an initialized Thanos StoreAPI listener.
+    pub const fn requires_store_filter(self) -> bool {
+        matches!(self, Self::ProxyAndStoreFilter | Self::StoreFilter)
+    }
+}
+
 /// Top-level shared application state passed to Axum handlers.
 pub struct AppState {
     runtime: ArcSwap<RuntimeState>,
@@ -66,6 +91,8 @@ pub struct AppState {
     aggregator: RwLock<Option<Arc<AggregateEngine>>>,
     instance_id: String,
     config_path: Option<PathBuf>,
+    serving_mode: ServingMode,
+    store_filter_ready: AtomicBool,
 }
 
 impl AppState {
@@ -91,7 +118,30 @@ impl AppState {
             aggregator: RwLock::new(agg),
             instance_id,
             config_path,
+            serving_mode: ServingMode::Proxy,
+            store_filter_ready: AtomicBool::new(false),
         }
+    }
+
+    /// Configure the active startup [`ServingMode`] evaluated by `/readyz`.
+    pub fn with_serving_mode(mut self, mode: ServingMode) -> Self {
+        self.serving_mode = mode;
+        self
+    }
+
+    /// Return the active startup [`ServingMode`].
+    pub fn serving_mode(&self) -> ServingMode {
+        self.serving_mode
+    }
+
+    /// Return whether the Thanos StoreAPI gRPC listener is currently bound and initialized.
+    pub fn is_store_filter_ready(&self) -> bool {
+        self.store_filter_ready.load(Ordering::Acquire)
+    }
+
+    /// Update the readiness state of the Thanos StoreAPI gRPC listener.
+    pub fn set_store_filter_ready(&self, ready: bool) {
+        self.store_filter_ready.store(ready, Ordering::Release);
     }
 
     pub fn instance_id(&self) -> &str {

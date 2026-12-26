@@ -9,7 +9,7 @@ use serde::Serialize;
 use seriesgate::api::proxy_router;
 use seriesgate::explain::{ExplainRequest, explain_query, format_explain_text};
 use seriesgate::metrics::metrics_router;
-use seriesgate::state::{AppState, RuntimeState, load_config_file};
+use seriesgate::state::{AppState, RuntimeState, ServingMode, load_config_file};
 use seriesgate::tls_server::serve_tls_with_reload;
 use seriesgate_core::{CallerClass, EndpointKind, RemoteConfig, ServerTlsConfig, StoreFilterConfig};
 use seriesgate_identity::tls::{TlsReloadCallback, ensure_default_crypto_provider};
@@ -260,6 +260,14 @@ fn run_explain(path: &Path, req: &ExplainRequest, format: OutputFormat) -> ExitC
     }
 }
 
+const fn serving_mode_for(mode: ServeMode, store_filter_enabled: bool) -> ServingMode {
+    match (mode, store_filter_enabled) {
+        (ServeMode::Proxy, false) => ServingMode::Proxy,
+        (ServeMode::Proxy, true) => ServingMode::ProxyAndStoreFilter,
+        (ServeMode::StoreFilter, _) => ServingMode::StoreFilter,
+    }
+}
+
 fn run_serve(config_path: PathBuf, mode: ServeMode) -> ExitCode {
     ensure_default_crypto_provider();
     tracing_subscriber::fmt().with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))).json().init();
@@ -298,8 +306,8 @@ fn run_serve(config_path: PathBuf, mode: ServeMode) -> ExitCode {
         }
     };
 
-    match rt.block_on(serve_async(Arc::new(AppState::new(runtime, Some(config_path))), mode, listen_addr, metrics_addr, remote_cfg, tls_cfg, store_filter_cfg))
-    {
+    let state = Arc::new(AppState::new(runtime, Some(config_path)).with_serving_mode(serving_mode_for(mode, store_filter_cfg.is_some())));
+    match rt.block_on(serve_async(state, mode, listen_addr, metrics_addr, remote_cfg, tls_cfg, store_filter_cfg)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             error!(error = %err, "seriesgate server exited with error");
@@ -328,6 +336,7 @@ async fn serve_async(
     } else {
         None
     };
+    state.set_store_filter_ready(store_listener.is_some());
 
     info!(
         mode = ?mode,
@@ -477,6 +486,8 @@ async fn serve_async(
     let store_cfg_swap = Arc::new(ArcSwap::from_pointee(state.runtime().config.clone()));
     let proxy_metrics = Arc::clone(&state.metrics);
     let store_metrics = Arc::clone(&state.metrics);
+    let shutdown_state = Arc::clone(&state);
+    let store_state = Arc::clone(&state);
     let metrics_app = metrics_router(state);
 
     let proxy_tls_rx = tls_reload_tx.subscribe();
@@ -485,6 +496,7 @@ async fn serve_async(
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let signal_task = tokio::spawn(async move {
         shutdown_signal().await;
+        shutdown_state.set_store_filter_ready(false);
         let _ = shutdown_tx.send(true);
     });
 
@@ -511,9 +523,11 @@ async fn serve_async(
                 let on_tls_reload: TlsReloadCallback = Arc::new(move |ok: bool| {
                     store_metrics.inc_tls_reload(if ok { "ok" } else { "error" });
                 });
-                serve_store_filter_with_reload(listener, store_cfg_swap, sf, Some(store_tls_rx), Some(on_tls_reload), store_shutdown)
+                let result = serve_store_filter_with_reload(listener, store_cfg_swap, sf, Some(store_tls_rx), Some(on_tls_reload), store_shutdown)
                     .await
-                    .map_err(|err| err.to_string())
+                    .map_err(|err| err.to_string());
+                store_state.set_store_filter_ready(false);
+                result
             }
             _ => Ok(()),
         }
@@ -649,6 +663,13 @@ mod tests {
             panic!("expected explain subcommand");
         };
         assert_eq!(effective_output_format(cli.output, format), OutputFormat::Json);
+    }
+
+    #[test]
+    fn serving_mode_mapping_covers_all_startup_topologies() {
+        assert_eq!(serving_mode_for(ServeMode::Proxy, false), ServingMode::Proxy);
+        assert_eq!(serving_mode_for(ServeMode::Proxy, true), ServingMode::ProxyAndStoreFilter);
+        assert_eq!(serving_mode_for(ServeMode::StoreFilter, true), ServingMode::StoreFilter);
     }
 
     #[tokio::test]
