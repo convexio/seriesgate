@@ -16,7 +16,7 @@ use seriesgate_identity::tls::{TlsReloadCallback, ensure_default_crypto_provider
 use seriesgate_remote::{PollOutcome, RemoteClient};
 use seriesgate_storeapi::serve_store_filter_with_reload;
 use tokio::net::TcpListener;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -482,14 +482,24 @@ async fn serve_async(
     let proxy_tls_rx = tls_reload_tx.subscribe();
     let store_tls_rx = tls_reload_tx.subscribe();
 
-    let metrics_srv = async { axum::serve(metrics_listener, metrics_app).with_graceful_shutdown(shutdown_signal()).await.map_err(|err| err.to_string()) };
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let signal_task = tokio::spawn(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    });
+
+    let metrics_shutdown = wait_for_shutdown(shutdown_rx.clone());
+    let proxy_shutdown = wait_for_shutdown(shutdown_rx.clone());
+    let store_shutdown = wait_for_shutdown(shutdown_rx);
+
+    let metrics_srv = async { axum::serve(metrics_listener, metrics_app).with_graceful_shutdown(metrics_shutdown).await.map_err(|err| err.to_string()) };
     let proxy_srv = async {
         match proxy_listener {
             Some(listener) => {
                 if let Some(tls) = &tls_cfg {
-                    serve_tls_with_reload(listener, proxy_app, tls, Some(proxy_tls_rx), Some(proxy_metrics), shutdown_signal()).await
+                    serve_tls_with_reload(listener, proxy_app, tls, Some(proxy_tls_rx), Some(proxy_metrics), proxy_shutdown).await
                 } else {
-                    axum::serve(listener, proxy_app).with_graceful_shutdown(shutdown_signal()).await.map_err(|err| err.to_string())
+                    axum::serve(listener, proxy_app).with_graceful_shutdown(proxy_shutdown).await.map_err(|err| err.to_string())
                 }
             }
             None => Ok(()),
@@ -501,7 +511,7 @@ async fn serve_async(
                 let on_tls_reload: TlsReloadCallback = Arc::new(move |ok: bool| {
                     store_metrics.inc_tls_reload(if ok { "ok" } else { "error" });
                 });
-                serve_store_filter_with_reload(listener, store_cfg_swap, sf, Some(store_tls_rx), Some(on_tls_reload), shutdown_signal())
+                serve_store_filter_with_reload(listener, store_cfg_swap, sf, Some(store_tls_rx), Some(on_tls_reload), store_shutdown)
                     .await
                     .map_err(|err| err.to_string())
             }
@@ -509,9 +519,22 @@ async fn serve_async(
         }
     };
 
-    tokio::try_join!(proxy_srv, metrics_srv, store_srv)?;
+    let result = tokio::try_join!(proxy_srv, metrics_srv, store_srv);
+    signal_task.abort();
+    result?;
     info!("seriesgate shut down cleanly");
     Ok(())
+}
+
+async fn wait_for_shutdown(mut rx: watch::Receiver<bool>) {
+    if *rx.borrow_and_update() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow_and_update() {
+            return;
+        }
+    }
 }
 
 async fn shutdown_signal() {
@@ -626,5 +649,22 @@ mod tests {
             panic!("expected explain subcommand");
         };
         assert_eq!(effective_output_format(cli.output, format), OutputFormat::Json);
+    }
+
+    #[tokio::test]
+    async fn shared_shutdown_watch_notifies_all_listeners() {
+        let (tx, rx) = watch::channel(false);
+        let a = tokio::spawn(wait_for_shutdown(rx.clone()));
+        let b = tokio::spawn(wait_for_shutdown(rx.clone()));
+        let c = tokio::spawn(wait_for_shutdown(rx));
+
+        let _ = tx.send(true);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            a.await.unwrap();
+            b.await.unwrap();
+            c.await.unwrap();
+        })
+        .await
+        .expect("all listener shutdown receivers should resolve together");
     }
 }

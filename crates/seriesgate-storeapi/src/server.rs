@@ -5,9 +5,11 @@
 use std::convert::Infallible;
 use std::future::Future;
 use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use bytes::Bytes;
@@ -26,7 +28,8 @@ use seriesgate_core::{Config, DnfPolicy, StoreFilterConfig};
 use seriesgate_identity::tls::{ReloadableTlsAcceptor, TlsReloadCallback, build_rustls_client_config_with_mtls};
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tower::Service;
 use tracing::{debug, info, warn};
@@ -298,7 +301,14 @@ async fn passthrough_unary(client: &H2Client, upstream_base: &str, path: &str, r
     let (tx, rx) = mpsc::channel(16);
     tokio::spawn(async move {
         let mut saw_trailers = false;
-        while let Some(frame_res) = upstream.body_mut().frame().await {
+        loop {
+            let frame_res = tokio::select! {
+                () = tx.closed() => return,
+                next = upstream.body_mut().frame() => match next {
+                    Some(res) => res,
+                    None => break,
+                },
+            };
             match frame_res {
                 Ok(frame) => {
                     if frame.is_trailers() {
@@ -338,7 +348,14 @@ async fn handle_series(client: &H2Client, upstream_base: &str, raw_body: Bytes, 
         let mut fb = GrpcFrameBuffer::default();
         let mut final_trailers: Option<HeaderMap> = None;
 
-        while let Some(frame_res) = upstream.body_mut().frame().await {
+        loop {
+            let frame_res = tokio::select! {
+                () = tx.closed() => return,
+                next = upstream.body_mut().frame() => match next {
+                    Some(res) => res,
+                    None => break,
+                },
+            };
             let frame = match frame_res {
                 Ok(f) => f,
                 Err(err) => {
@@ -490,6 +507,45 @@ async fn handle_label_values(client: &H2Client, upstream_base: &str, raw_body: B
     unary_grpc_response(encode_grpc_frame(&merged), "0", None)
 }
 
+/// Default maximum time to wait for active StoreAPI HTTP/2 connections to drain during graceful shutdown.
+pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow_and_update() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow_and_update() {
+            return;
+        }
+    }
+}
+
+async fn serve_h2_connection<I, S>(io: I, svc: S, peer_addr: SocketAddr, conn_shutdown_rx: &mut watch::Receiver<bool>, tls: bool)
+where
+    I: Read + Write + Unpin + Send + 'static,
+    S: hyper::service::Service<Request<Incoming>, Response = Response<ChannelBody>, Error = Infallible>,
+    S::Future: Future<Output = Result<Response<ChannelBody>, Infallible>> + Send + 'static,
+{
+    let conn = http2::Builder::new(TokioExecutor::new()).serve_connection(io, svc);
+    tokio::pin!(conn);
+
+    let served = tokio::select! {
+        res = conn.as_mut() => res,
+        () = wait_for_shutdown(conn_shutdown_rx) => {
+            conn.as_mut().graceful_shutdown();
+            conn.await
+        }
+    };
+    if let Err(err) = served {
+        if tls {
+            debug!(peer = %peer_addr, error = %err, "StoreAPI gRPC TLS connection closed");
+        } else {
+            debug!(peer = %peer_addr, error = %err, "StoreAPI gRPC connection closed");
+        }
+    }
+}
+
 /// Serve the Thanos StoreAPI gRPC LBAC filter on `listener` until `shutdown` completes.
 ///
 /// Automatically enables inbound TLS/mTLS (with periodic disk hot-reload) when `sf.tls` is set,
@@ -511,6 +567,23 @@ pub async fn serve_store_filter_with_reload<F>(
     reload_rx: Option<broadcast::Receiver<()>>,
     on_tls_reload: Option<TlsReloadCallback>,
     shutdown: F,
+) -> Result<(), StoreFilterError>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    serve_store_filter_with_reload_and_drain_timeout(listener, config_swap, sf, reload_rx, on_tls_reload, shutdown, DEFAULT_DRAIN_TIMEOUT).await
+}
+
+/// Serve the Thanos StoreAPI gRPC LBAC filter on `listener` with optional TLS hot-reload and a
+/// configurable bounded graceful connection drain deadline after `shutdown` resolves.
+pub async fn serve_store_filter_with_reload_and_drain_timeout<F>(
+    listener: TcpListener,
+    config_swap: Arc<ArcSwap<Config>>,
+    sf: StoreFilterConfig,
+    reload_rx: Option<broadcast::Receiver<()>>,
+    on_tls_reload: Option<TlsReloadCallback>,
+    shutdown: F,
+    drain_timeout: Duration,
 ) -> Result<(), StoreFilterError>
 where
     F: Future<Output = ()> + Send + 'static,
@@ -562,11 +635,15 @@ where
 
     let client: H2Client = Client::builder(TokioExecutor::new()).http2_only(true).build(connector);
     let sf = Arc::new(sf);
+    let (conn_shutdown_tx, conn_shutdown_rx) = watch::channel(false);
+    let mut connections: JoinSet<()> = JoinSet::new();
     tokio::pin!(shutdown);
 
     loop {
         tokio::select! {
+            biased;
             _ = &mut shutdown => break,
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
             accepted = listener.accept() => {
                 let (stream, peer_addr) = match accepted {
                     Ok(p) => p,
@@ -579,31 +656,50 @@ where
                 let sf = Arc::clone(&sf);
                 let client = client.clone();
                 let acceptor: Option<Arc<TlsAcceptor>> = inbound_tls.as_ref().map(|(swap, _, _)| swap.load_full());
+                let mut conn_shutdown_rx = conn_shutdown_rx.clone();
 
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     let svc = service_fn(move |req| {
                         handle_grpc_request(req, Arc::clone(&cfg_swap), Arc::clone(&sf), client.clone())
                     });
                     if let Some(tls_acceptor) = acceptor {
-                        let tls_stream = match tls_acceptor.accept(stream).await {
-                            Ok(s) => s,
-                            Err(err) => {
-                                debug!(peer = %peer_addr, error = %err, "StoreAPI gRPC TLS handshake failed");
+                        let tls_stream = tokio::select! {
+                            res = tls_acceptor.accept(stream) => match res {
+                                Ok(s) => s,
+                                Err(err) => {
+                                    debug!(peer = %peer_addr, error = %err, "StoreAPI gRPC TLS handshake failed");
+                                    return;
+                                }
+                            },
+                            () = wait_for_shutdown(&mut conn_shutdown_rx) => {
+                                debug!(peer = %peer_addr, "aborting incomplete StoreAPI gRPC TLS handshake on shutdown");
                                 return;
                             }
                         };
-                        let io = TokioIo::new(tls_stream);
-                        if let Err(err) = http2::Builder::new(TokioExecutor::new()).serve_connection(io, svc).await {
-                            debug!(peer = %peer_addr, error = %err, "StoreAPI gRPC TLS connection closed");
-                        }
+                        serve_h2_connection(TokioIo::new(tls_stream), svc, peer_addr, &mut conn_shutdown_rx, true).await;
                     } else {
-                        let io = TokioIo::new(stream);
-                        if let Err(err) = http2::Builder::new(TokioExecutor::new()).serve_connection(io, svc).await {
-                            debug!(peer = %peer_addr, error = %err, "StoreAPI gRPC connection closed");
-                        }
+                        serve_h2_connection(TokioIo::new(stream), svc, peer_addr, &mut conn_shutdown_rx, false).await;
                     }
                 });
             }
+        }
+    }
+
+    drop(listener);
+    let _ = conn_shutdown_tx.send(true);
+
+    if !connections.is_empty() {
+        let drain_res = tokio::time::timeout(drain_timeout, async { while connections.join_next().await.is_some() {} }).await;
+
+        if drain_res.is_err() {
+            let remaining = connections.len();
+            warn!(
+                remaining,
+                drain_timeout_ms = drain_timeout.as_millis() as u64,
+                "StoreAPI gRPC graceful shutdown drain deadline expired; aborting remaining connections"
+            );
+            connections.abort_all();
+            while connections.join_next().await.is_some() {}
         }
     }
 

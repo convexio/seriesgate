@@ -9,4 +9,7 @@ pub mod proto;
 pub mod server;
 
 pub use filter::{dnf_clause_to_store_matchers, filter_series_response, merge_label_names, merge_label_values};
-pub use server::{StoreConnector, StoreFilterError, StoreIo, serve_store_filter, serve_store_filter_with_reload};
+pub use server::{
+    DEFAULT_DRAIN_TIMEOUT, StoreConnector, StoreFilterError, StoreIo, serve_store_filter, serve_store_filter_with_reload,
+    serve_store_filter_with_reload_and_drain_timeout,
+};

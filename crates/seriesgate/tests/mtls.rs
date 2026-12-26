@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Bytes;
@@ -19,7 +19,7 @@ use rustls_pki_types::ServerName;
 use seriesgate::api::proxy_router;
 use seriesgate::metrics::Metrics;
 use seriesgate::state::{AppState, RuntimeState};
-use seriesgate::tls_server::{serve_tls, serve_tls_with_reload};
+use seriesgate::tls_server::{serve_tls, serve_tls_with_reload, serve_tls_with_reload_and_drain_timeout};
 use seriesgate_backfeed::codec::encode_snappy_write_request;
 use seriesgate_backfeed::proto::{Label, Sample, TimeSeries, WriteRequest};
 use seriesgate_core::{Config, PromDuration, ServerTlsConfig};
@@ -522,4 +522,157 @@ async fn live_tls_cert_hot_reload_swaps_cert_without_restart_and_retains_valid_o
 
     let _ = shutdown_tx.send(());
     srv_handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn https_graceful_shutdown_drains_in_flight_delayed_response() {
+    let certs = generate_ephemeral_certs("shutdown-drain");
+    let tls_cfg = ServerTlsConfig {
+        cert_file: certs.server_cert.to_string_lossy().into_owned(),
+        key_file: certs.server_key.to_string_lossy().into_owned(),
+        client_ca_file: None,
+        require_client_cert: false,
+        reload_interval: None,
+    };
+
+    let (entered_tx, entered_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+
+    let router = Router::new().route(
+        "/slow",
+        get({
+            let entered_tx = Arc::clone(&entered_tx);
+            let release_rx = Arc::clone(&release_rx);
+            move || {
+                let entered_tx = Arc::clone(&entered_tx);
+                let release_rx = Arc::clone(&release_rx);
+                async move {
+                    let tx = entered_tx.lock().unwrap().take();
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                    }
+                    let rx = release_rx.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.await;
+                    }
+                    (StatusCode::OK, "drained-ok")
+                }
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let srv_handle = tokio::spawn(async move {
+        serve_tls_with_reload_and_drain_timeout(
+            listener,
+            router,
+            &tls_cfg,
+            None,
+            None,
+            async {
+                let _ = shutdown_rx.await;
+            },
+            Duration::from_secs(5),
+        )
+        .await
+    });
+
+    let client = build_reqwest_client_with_mtls(Some(certs.ca_cert.to_str().unwrap()), None, None, 10).unwrap();
+    let req_handle = tokio::spawn({
+        let client = client.clone();
+        async move { client.get(format!("https://127.0.0.1:{}/slow", addr.port())).send().await }
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), entered_rx).await.expect("timed out waiting for handler entry").unwrap();
+
+    // Trigger shutdown while the HTTPS request is actively in flight.
+    let _ = shutdown_tx.send(());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!srv_handle.is_finished(), "HTTPS server must wait for in-flight connection to drain before returning");
+    assert!(TcpStream::connect(addr).await.is_err(), "HTTPS listener should stop accepting new connections once shutdown begins");
+
+    // Release the delayed response and verify it completes cleanly before server exit.
+    let _ = release_tx.send(());
+    let resp = tokio::time::timeout(Duration::from_secs(2), req_handle)
+        .await
+        .expect("timed out waiting for in-flight HTTPS response")
+        .unwrap()
+        .expect("in-flight HTTPS request must complete cleanly during graceful shutdown");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.text().await.unwrap(), "drained-ok");
+
+    tokio::time::timeout(Duration::from_secs(2), srv_handle).await.expect("timed out waiting for HTTPS server to exit after draining").unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn https_graceful_shutdown_enforces_bounded_drain_deadline_on_stalled_connection() {
+    let certs = generate_ephemeral_certs("shutdown-deadline");
+    let tls_cfg = ServerTlsConfig {
+        cert_file: certs.server_cert.to_string_lossy().into_owned(),
+        key_file: certs.server_key.to_string_lossy().into_owned(),
+        client_ca_file: None,
+        require_client_cert: false,
+        reload_interval: None,
+    };
+
+    let (entered_tx, entered_rx) = oneshot::channel::<()>();
+    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+
+    let router = Router::new().route(
+        "/hang",
+        get({
+            let entered_tx = Arc::clone(&entered_tx);
+            move || {
+                let entered_tx = Arc::clone(&entered_tx);
+                async move {
+                    let tx = entered_tx.lock().unwrap().take();
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                    }
+                    std::future::pending::<()>().await;
+                    StatusCode::OK
+                }
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let drain_timeout = Duration::from_millis(200);
+    let srv_handle = tokio::spawn(async move {
+        serve_tls_with_reload_and_drain_timeout(
+            listener,
+            router,
+            &tls_cfg,
+            None,
+            None,
+            async {
+                let _ = shutdown_rx.await;
+            },
+            drain_timeout,
+        )
+        .await
+    });
+
+    let client = build_reqwest_client_with_mtls(Some(certs.ca_cert.to_str().unwrap()), None, None, 10).unwrap();
+    let req_handle = tokio::spawn(async move { client.get(format!("https://127.0.0.1:{}/hang", addr.port())).send().await });
+
+    tokio::time::timeout(Duration::from_secs(2), entered_rx).await.expect("timed out waiting for handler entry").unwrap();
+
+    let started = Instant::now();
+    let _ = shutdown_tx.send(());
+
+    tokio::time::timeout(Duration::from_secs(2), srv_handle).await.expect("HTTPS server must return promptly once drain deadline expires").unwrap().unwrap();
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(150), "expected server to wait for drain deadline (~200ms), exited too early in {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(2), "expected server to exit promptly after drain deadline, took {elapsed:?}");
+
+    let req_res =
+        tokio::time::timeout(Duration::from_secs(2), req_handle).await.expect("stalled client request should terminate once server aborts connection").unwrap();
+    assert!(req_res.is_err(), "expected stalled HTTPS request to fail once server aborted connection after drain deadline");
 }

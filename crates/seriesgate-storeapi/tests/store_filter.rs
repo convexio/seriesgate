@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use bytes::{Bytes, BytesMut};
@@ -25,9 +26,9 @@ use seriesgate_storeapi::grpc::{GrpcFrameBuffer, decode_unary_grpc, encode_grpc_
 use seriesgate_storeapi::proto::{
     Label, LabelNamesRequest, LabelNamesResponse, LabelValuesRequest, LabelValuesResponse, Series, SeriesBatch, SeriesResponse, series_response,
 };
-use seriesgate_storeapi::{StoreConnector, serve_store_filter};
+use seriesgate_storeapi::{StoreConnector, serve_store_filter, serve_store_filter_with_reload_and_drain_timeout};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 async fn handle_mock_thanos_store_request(req: Request<Incoming>) -> Result<Response<TwoFrameBody>, Infallible> {
@@ -604,4 +605,301 @@ allow = [{{ env = "dev", app = "payments" }}]
 
     let _ = tx.send(());
     srv.await.unwrap().unwrap();
+}
+
+struct MpscFrameBody {
+    rx: mpsc::Receiver<Frame<Bytes>>,
+}
+
+impl hyper::body::Body for MpscFrameBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        match self.rx.poll_recv(cx) {
+            std::task::Poll::Ready(Some(frame)) => std::task::Poll::Ready(Some(Ok(frame))),
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+fn allowed_series_frame(chunk: Vec<u8>) -> Bytes {
+    encode_grpc_frame(&SeriesResponse {
+        result: Some(series_response::Result::Series(Series {
+            labels: vec![
+                Label { name: "__name__".into(), value: "http_requests_total".into() },
+                Label { name: "env".into(), value: "prod".into() },
+                Label { name: "app".into(), value: "billing".into() },
+            ],
+            chunks: vec![chunk],
+        })),
+    })
+}
+
+async fn spawn_controlled_streaming_thanos_store(release: Option<oneshot::Receiver<()>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let release = Arc::new(Mutex::new(release));
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else { break };
+            let release = Arc::clone(&release);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let release = Arc::clone(&release);
+                    async move {
+                        let _ = req.into_body().collect().await;
+                        let (tx, rx) = mpsc::channel(8);
+                        let release_rx = release.lock().unwrap().take();
+                        tokio::spawn(async move {
+                            // Emit first gRPC Series frame immediately so the client observes an open stream.
+                            if tx.send(Frame::data(allowed_series_frame(vec![0x11, 0x22]))).await.is_err() {
+                                return;
+                            }
+                            if let Some(rx) = release_rx {
+                                let _ = rx.await;
+                                if tx.send(Frame::data(allowed_series_frame(vec![0x33, 0x44]))).await.is_err() {
+                                    return;
+                                }
+                                let mut trailers = HeaderMap::new();
+                                trailers.insert(HeaderName::from_static("grpc-status"), HeaderValue::from_static("0"));
+                                let _ = tx.send(Frame::trailers(trailers)).await;
+                            } else {
+                                // Stall until the proxy aborts the connection and drops the stream receiver.
+                                tx.closed().await;
+                            }
+                        });
+                        Ok::<_, Infallible>(
+                            Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, "application/grpc").body(MpscFrameBody { rx }).unwrap(),
+                        )
+                    }
+                });
+                let _ = http2::Builder::new(TokioExecutor::new()).serve_connection(io, svc).await;
+            });
+        }
+    });
+
+    format!("http://{addr}")
+}
+
+fn build_storeapi_shutdown_config(upstream_url: &str, inbound_tls: Option<&TempStoreCerts>) -> Config {
+    let tls_block = if let Some(certs) = inbound_tls {
+        format!(
+            r#"
+[store_filter.tls]
+cert_file = "{}"
+key_file = "{}"
+"#,
+            certs.filter_cert.display(),
+            certs.filter_key.display(),
+        )
+    } else {
+        String::new()
+    };
+
+    let toml = format!(
+        r#"
+[pools.operational]
+url = "http://127.0.0.1:19999"
+
+[store_filter]
+enabled = true
+listen = "127.0.0.1:0"
+upstream_url = "{upstream_url}"
+{tls_block}
+
+[[policies]]
+name = "prod-billing"
+groups = ["cn=billing,ou=groups,dc=example,dc=org"]
+allow = [{{ env = "prod", app = "billing" }}]
+"#
+    );
+
+    Config::from_toml_str(&toml).unwrap()
+}
+
+fn build_storeapi_test_client(inbound_tls: Option<&TempStoreCerts>) -> Client<StoreConnector, Full<Bytes>> {
+    let connector = if let Some(certs) = inbound_tls {
+        let client_cfg = build_rustls_client_config_with_mtls(Some(certs.ca_cert.to_str().unwrap()), None, None, vec![b"h2".to_vec()]).unwrap();
+        StoreConnector::with_tls(client_cfg, Some(ServerName::try_from("localhost").unwrap()))
+    } else {
+        StoreConnector::plaintext()
+    };
+    Client::builder(TokioExecutor::new()).http2_only(true).build::<_, Full<Bytes>>(connector)
+}
+
+async fn assert_storeapi_drains_in_flight_stream(use_tls: bool) {
+    let certs = use_tls.then(|| generate_store_certs("shutdown-drain"));
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let upstream_url = spawn_controlled_streaming_thanos_store(Some(release_rx)).await;
+
+    let cfg = build_storeapi_shutdown_config(&upstream_url, certs.as_ref());
+    let sf = cfg.store_filter.clone().unwrap();
+    let cfg_swap = Arc::new(ArcSwap::from_pointee(cfg));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let srv = tokio::spawn(async move {
+        serve_store_filter_with_reload_and_drain_timeout(
+            listener,
+            cfg_swap,
+            sf,
+            None,
+            None,
+            async {
+                let _ = shutdown_rx.await;
+            },
+            Duration::from_secs(5),
+        )
+        .await
+    });
+
+    let client = build_storeapi_test_client(certs.as_ref());
+    let scheme = if use_tls { "https" } else { "http" };
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("{scheme}://{proxy_addr}/thanos.Store/Series").parse::<Uri>().unwrap())
+        .header(header::CONTENT_TYPE, "application/grpc")
+        .header("x-seriesgate-groups", "cn=billing,ou=groups,dc=example,dc=org")
+        .body(Full::new(Bytes::from_static(&[0, 0, 0, 0, 0])))
+        .unwrap();
+
+    let mut resp = tokio::time::timeout(Duration::from_secs(2), client.request(req)).await.expect("timed out starting StoreAPI Series stream").unwrap();
+    let mut fb = GrpcFrameBuffer::default();
+    let mut kept_chunks: Vec<Vec<u8>> = Vec::new();
+    let mut grpc_status: Option<String> = None;
+
+    // Wait until Frame 1 arrives so we know the HTTP/2 gRPC stream is actively open and mid-flight.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while kept_chunks.is_empty() {
+            let frame = resp.body_mut().frame().await.expect("stream ended before first frame").unwrap();
+            if let Some(data) = frame.data_ref() {
+                fb.push(data);
+                while let Some(payload) = fb.next_frame().unwrap() {
+                    let msg = SeriesResponse::decode(payload).unwrap();
+                    if let Some(series_response::Result::Series(s)) = msg.result {
+                        kept_chunks.extend(s.chunks);
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for first gRPC Series frame");
+    assert_eq!(kept_chunks, vec![vec![0x11, 0x22]]);
+
+    // Trigger graceful shutdown while the HTTP/2 stream is still open.
+    let _ = shutdown_tx.send(());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!srv.is_finished(), "StoreAPI server must wait for active HTTP/2 stream to finish draining");
+    assert!(TcpStream::connect(proxy_addr).await.is_err(), "StoreAPI listener should stop accepting new connections once shutdown begins");
+
+    // Release the second frame + trailers from upstream and verify the client receives the full stream.
+    let _ = release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(frame_res) = resp.body_mut().frame().await {
+            let frame = frame_res.expect("in-flight HTTP/2 gRPC stream must complete cleanly during graceful shutdown");
+            if let Some(data) = frame.data_ref() {
+                fb.push(data);
+                while let Some(payload) = fb.next_frame().unwrap() {
+                    let msg = SeriesResponse::decode(payload).unwrap();
+                    if let Some(series_response::Result::Series(s)) = msg.result {
+                        kept_chunks.extend(s.chunks);
+                    }
+                }
+            } else if let Some(tr) = frame.trailers_ref() {
+                grpc_status = tr.get("grpc-status").and_then(|v| v.to_str().ok()).map(str::to_owned);
+            }
+        }
+    })
+    .await
+    .expect("timed out draining remaining gRPC frames");
+
+    assert_eq!(kept_chunks, vec![vec![0x11, 0x22], vec![0x33, 0x44]]);
+    assert_eq!(grpc_status.as_deref(), Some("0"));
+
+    tokio::time::timeout(Duration::from_secs(2), srv).await.expect("StoreAPI server should exit promptly once active stream drains").unwrap().unwrap();
+}
+
+async fn assert_storeapi_enforces_drain_deadline(use_tls: bool) {
+    let certs = use_tls.then(|| generate_store_certs("shutdown-deadline"));
+    let upstream_url = spawn_controlled_streaming_thanos_store(None).await;
+
+    let cfg = build_storeapi_shutdown_config(&upstream_url, certs.as_ref());
+    let sf = cfg.store_filter.clone().unwrap();
+    let cfg_swap = Arc::new(ArcSwap::from_pointee(cfg));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let drain_timeout = Duration::from_millis(200);
+    let srv = tokio::spawn(async move {
+        serve_store_filter_with_reload_and_drain_timeout(
+            listener,
+            cfg_swap,
+            sf,
+            None,
+            None,
+            async {
+                let _ = shutdown_rx.await;
+            },
+            drain_timeout,
+        )
+        .await
+    });
+
+    let client = build_storeapi_test_client(certs.as_ref());
+    let scheme = if use_tls { "https" } else { "http" };
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("{scheme}://{proxy_addr}/thanos.Store/Series").parse::<Uri>().unwrap())
+        .header(header::CONTENT_TYPE, "application/grpc")
+        .header("x-seriesgate-groups", "cn=billing,ou=groups,dc=example,dc=org")
+        .body(Full::new(Bytes::from_static(&[0, 0, 0, 0, 0])))
+        .unwrap();
+
+    let mut resp = tokio::time::timeout(Duration::from_secs(2), client.request(req)).await.expect("timed out starting StoreAPI Series stream").unwrap();
+    let mut fb = GrpcFrameBuffer::default();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let frame = resp.body_mut().frame().await.expect("stream ended before first frame").unwrap();
+            if let Some(data) = frame.data_ref() {
+                fb.push(data);
+                if fb.next_frame().unwrap().is_some() {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for first gRPC Series frame");
+
+    let started = Instant::now();
+    let _ = shutdown_tx.send(());
+
+    tokio::time::timeout(Duration::from_secs(2), srv).await.expect("StoreAPI server must return promptly once drain deadline expires").unwrap().unwrap();
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(150), "expected StoreAPI server to wait for drain deadline (~200ms), exited too early in {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(2), "expected StoreAPI server to exit promptly after drain deadline, took {elapsed:?}");
+
+    // The stalled stream must terminate without clean gRPC trailers once the connection is aborted.
+    let tail_res =
+        tokio::time::timeout(Duration::from_secs(2), resp.body_mut().frame()).await.expect("stalled gRPC stream should terminate after server abort");
+    assert!(matches!(tail_res, Some(Err(_)) | None), "expected stalled gRPC stream to error or close cleanly without completion trailers, got: {tail_res:?}");
+}
+
+#[tokio::test]
+async fn storeapi_graceful_shutdown_drains_in_flight_http2_stream_plaintext_and_tls() {
+    assert_storeapi_drains_in_flight_stream(false).await;
+    assert_storeapi_drains_in_flight_stream(true).await;
+}
+
+#[tokio::test]
+async fn storeapi_graceful_shutdown_enforces_bounded_drain_deadline_plaintext_and_tls() {
+    assert_storeapi_enforces_drain_deadline(false).await;
+    assert_storeapi_enforces_drain_deadline(true).await;
 }
