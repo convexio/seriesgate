@@ -125,13 +125,25 @@ jobs:
           syft dir:. -o spdx-json="dist/seriesgate-${GITHUB_REF_NAME}.spdx.json"
           (cd dist && sha256sum seriesgate-*.tar.gz seriesgate-*.tgz seriesgate-*.spdx.json > checksums.txt)
 
-      - name: Create GitHub Release
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            dist/seriesgate-*.tar.gz \
-            dist/seriesgate-*.tgz \
-            dist/seriesgate-*.spdx.json \
-            dist/checksums.txt \
-            --generate-notes
+          set -eu
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" \
+              dist/seriesgate-*.tgz \
+              dist/seriesgate-*.spdx.json \
+              --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              dist/seriesgate-*.tar.gz \
+              dist/seriesgate-*.tgz \
+              dist/seriesgate-*.spdx.json \
+              dist/checksums.txt \
+              --generate-notes || \
+            gh release upload "${GITHUB_REF_NAME}" \
+              dist/seriesgate-*.tgz \
+              dist/seriesgate-*.spdx.json \
+              --clobber
+          fi
