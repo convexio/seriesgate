@@ -29,6 +29,30 @@ pub enum PollOutcome {
     FetchFailed { error: String },
 }
 
+/// Outcome of attempting to bootstrap from the local remote-configuration disk cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CachedStartupOutcome {
+    /// No disk cache is configured or no valid cached file is present on disk.
+    None,
+    /// Cached configuration parsed, passed `apply_fn`, and committed its digest and ETag.
+    Applied { sha256: String },
+    /// Reading, parsing, validating, or initializing the cached configuration failed;
+    /// `applied_hash` and `etag` remain uncommitted so subsequent polls can retry recovery.
+    Failed { sha256: Option<String>, error: String },
+}
+
+fn sanitize_config_error(err: seriesgate_core::ConfigError) -> String {
+    // TOML parser errors can quote the offending line, including credentials.
+    match err {
+        seriesgate_core::ConfigError::ParseToml(error) => {
+            let offset = error.span().map_or(0, |span| span.start);
+            format!("invalid remote TOML near byte {offset}")
+        }
+        seriesgate_core::ConfigError::Matcher(_) => "invalid remote label matcher".to_owned(),
+        seriesgate_core::ConfigError::Validation(_) => "remote configuration failed validation".to_owned(),
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SyncState {
     etag: Option<String>,
@@ -96,33 +120,60 @@ impl RemoteClient {
         self.usage_url.as_deref()
     }
 
-    /// Load a validated last-known-good configuration from disk cache on startup (if configured and present).
-    pub async fn load_cached_startup(&self) -> Option<(String, Config)> {
-        let cache = self.disk_cache.as_ref()?;
+    /// Load a candidate configuration from disk cache on startup and commit its digest and ETag
+    /// only after `apply_fn` succeeds.
+    ///
+    /// Disk-cache bytes are preserved even when parsing or runtime initialization fails so offline
+    /// cold restarts retain last-known-good state, while `applied_hash` and `etag` stay unset so
+    /// subsequent polls can fetch and retry the same revision once missing startup dependencies recover.
+    pub async fn apply_cached_startup<F>(&self, apply_fn: F) -> CachedStartupOutcome
+    where
+        F: FnOnce(Config) -> Result<(), String>,
+    {
+        let Some(cache) = self.disk_cache.as_ref() else {
+            return CachedStartupOutcome::None;
+        };
         let cached = match cache.load() {
             Ok(Some(c)) => c,
-            Ok(None) => return None,
+            Ok(None) => return CachedStartupOutcome::None,
             Err(err) => {
+                let msg = format!("failed to read remote config disk cache: {err}");
                 warn!(error = %err, "failed to read remote config disk cache");
-                return None;
+                self.record_fetch_error(msg.clone()).await;
+                return CachedStartupOutcome::Failed { sha256: None, error: msg };
             }
         };
-        match Config::from_toml_str(&cached.toml) {
-            Ok(mut parsed) => {
-                if parsed.remote.is_none() {
-                    parsed.remote = Some(self.cfg.clone());
-                }
-                let mut guard = self.state.write().await;
-                guard.applied_hash = Some(cached.sha256.clone());
-                guard.desired_hash = Some(cached.sha256.clone());
-                guard.etag = Some(cached.sha256.clone());
-                Some((cached.sha256, parsed))
-            }
+
+        let mut parsed = match Config::from_toml_str(&cached.toml) {
+            Ok(c) => c,
             Err(err) => {
-                warn!(error = %err, "ignoring invalid cached remote config on disk");
-                None
+                let msg = sanitize_config_error(err);
+                warn!(sha256 = %cached.sha256, error = %msg, "ignoring invalid cached remote config on disk");
+                self.record_validation_error(cached.sha256.clone(), msg.clone()).await;
+                return CachedStartupOutcome::Failed { sha256: Some(cached.sha256), error: msg };
             }
+        };
+
+        // Preserve bootstrap `[remote]` block if the cached artifact omits it so we never orphan the proxy.
+        if parsed.remote.is_none() {
+            parsed.remote = Some(self.cfg.clone());
         }
+
+        if let Err(err) = apply_fn(parsed) {
+            self.record_validation_error(cached.sha256.clone(), err.clone()).await;
+            return CachedStartupOutcome::Failed { sha256: Some(cached.sha256), error: err };
+        }
+
+        {
+            let mut guard = self.state.write().await;
+            guard.applied_hash = Some(cached.sha256.clone());
+            guard.desired_hash = Some(cached.sha256.clone());
+            guard.etag = Some(cached.sha256.clone());
+            guard.status = RemoteStatus::Healthy;
+            guard.last_error = None;
+        }
+
+        CachedStartupOutcome::Applied { sha256: cached.sha256 }
     }
 
     /// Perform one conditional `GET <remote.url>`, validate in memory, and invoke `apply_fn` on change.
@@ -207,15 +258,7 @@ impl RemoteClient {
         let mut parsed = match Config::from_toml_str(&body) {
             Ok(c) => c,
             Err(err) => {
-                // TOML parser errors can quote the offending line, including credentials.
-                let msg = match err {
-                    seriesgate_core::ConfigError::ParseToml(error) => {
-                        let offset = error.span().map_or(0, |span| span.start);
-                        format!("invalid remote TOML near byte {offset}")
-                    }
-                    seriesgate_core::ConfigError::Matcher(_) => "invalid remote label matcher".to_owned(),
-                    seriesgate_core::ConfigError::Validation(_) => "remote configuration failed validation".to_owned(),
-                };
+                let msg = sanitize_config_error(err);
                 self.record_validation_error(sha.clone(), msg.clone()).await;
                 return PollOutcome::ValidationFailed { sha256: sha, error: msg };
             }

@@ -45,7 +45,7 @@ client_key_file = "/etc/seriesgate/mtls/client.key"
 - `User-Agent: seriesgate/<version>`
 - `X-Seriesgate-Instance-Id: <instance_id>`
 - `Authorization: Bearer <token>` *(when configured)*
-- `If-None-Match: "<etag>"` *(sent after the first successful fetch)*
+- `If-None-Match: "<etag>"` *(sent only after a remote or cached artifact has been successfully initialized and applied)*
 
 ### Response Semantics
 - **`304 Not Modified`**: No change; active runtime state is untouched.
@@ -57,6 +57,14 @@ client_key_file = "/etc/seriesgate/mtls/client.key"
   5. On success, the artifact is persisted atomically (`temp + rename`) to `<cache_dir>/last-good.toml` and `<cache_dir>/last-good.sha256`.
   6. On any parse, validation, or initialization error, **the last-known-good configuration remains active** and the next heartbeat reports `status = "reload_failed"` with `last_error`.
 - **Non-2xx / Network Error**: The last-known-good configuration remains active indefinitely. Control-plane outages never interrupt live Grafana queries or alert backfeeds. On process restart during an outage, Seriesgate bootstraps from `<cache_dir>/last-good.toml`.
+
+### Startup Disk-Cache Recovery Semantics
+When `cache_dir` contains a previously persisted `<cache_dir>/last-good.toml`, Seriesgate treats it as a **candidate** during startup rather than immediately committing its cursor:
+
+1. Seriesgate parses, validates, and initializes a full `RuntimeState` from the cached artifact (preserving the bootstrap `[remote]` block if omitted) before atomically swapping it into the live proxy.
+2. **Commit-after-apply invariant:** `applied_hash`, `desired_hash`, and the conditional-GET `ETag` are committed **only after** runtime initialization and swap succeed.
+3. **Failure preservation & self-healing:** If reading, parsing, validating, or initializing the cached artifact fails (for example, a referenced pool `ca_file` or secret mount is temporarily absent at pod startup), Seriesgate retains the bootstrap runtime, **preserves the disk-cache files on disk** for offline cold-restart continuity, leaves `applied_hash` and `ETag` unset (`null`), and records `desired_hash` with `status = "reload_failed"` and `last_error` (or `status = "degraded"` on a disk read error).
+4. Because `ETag` and `applied_hash` remain unset after a failed cached startup, subsequent polls omit `If-None-Match` and will not short-circuit on `304 Not Modified` or identical response bytes. Once the missing dependency recovers, the next `200 OK` poll serving the same revision initializes and swaps the runtime once, commits `applied_hash` and `ETag`, and transitions heartbeats to `status = "healthy"`.
 
 ---
 
@@ -93,7 +101,7 @@ client_key_file = "/etc/seriesgate/mtls/client.key"
 
 ### Status Values
 - `healthy`: Last poll succeeded (`200` applied or `304 Not Modified`).
-- `reload_failed`: Latest delivered artifact (`desired_hash`) failed validation or runtime initialization; `applied_hash` remains on the last-known-good artifact and `last_error` carries diagnostics for rollout guardrails.
+- `reload_failed`: Latest delivered or cached startup artifact (`desired_hash`) failed validation or runtime initialization; `applied_hash` remains on the last-known-good artifact (`null` if no remote artifact has been applied yet) and `last_error` carries diagnostics for rollout guardrails.
 - `degraded`: Control plane was unreachable or returned a non-2xx/304 status; `applied_hash` remains active.
 
 ---
