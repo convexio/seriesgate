@@ -15,7 +15,7 @@ use seriesgate::state::{AppState, RuntimeState, ServingMode};
 use seriesgate::tls_server::serve_tls_with_reload;
 use seriesgate_core::{CallerClass, Config, ConfigError, EndpointKind, RemoteConfig, ServerTlsConfig, StoreFilterConfig};
 use seriesgate_identity::tls::{TlsReloadCallback, ensure_default_crypto_provider};
-use seriesgate_remote::{PollOutcome, RemoteClient};
+use seriesgate_remote::{CachedStartupOutcome, PollOutcome, RemoteClient};
 use seriesgate_storeapi::serve_store_filter_with_reload;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, watch};
@@ -485,14 +485,25 @@ async fn serve_async(
     // Optional Phase 2 open HTTP remote-config pull & heartbeat loops.
     if let Some(rcfg) = remote_cfg {
         let client = Arc::new(RemoteClient::new(rcfg.clone(), env!("CARGO_PKG_VERSION")).map_err(|err| CliError::Runtime(err.to_string()))?);
-        if let Some((sha, cached_cfg)) = client.load_cached_startup().await {
-            match RuntimeState::from_config(cached_cfg) {
-                Ok(rt) => {
-                    state.swap_runtime(rt);
-                    info!(sha256 = %sha, "bootstrapped seriesgate from cached remote configuration");
-                }
-                Err(err) => warn!(error = %err, "ignoring cached remote configuration that failed runtime init"),
+        match client
+            .apply_cached_startup(|cached_cfg| {
+                let rt = RuntimeState::from_config(cached_cfg)?;
+                state.swap_runtime(rt);
+                Ok(())
+            })
+            .await
+        {
+            CachedStartupOutcome::Applied { sha256 } => {
+                info!(sha256 = %sha256, "bootstrapped seriesgate from cached remote configuration");
             }
+            CachedStartupOutcome::Failed { sha256, error } => {
+                warn!(
+                    sha256 = sha256.as_deref().unwrap_or("unknown"),
+                    error = %error,
+                    "ignoring cached remote configuration that failed runtime init; retaining bootstrap runtime"
+                );
+            }
+            CachedStartupOutcome::None => {}
         }
 
         // Initial best-effort pull before entering steady-state loop.

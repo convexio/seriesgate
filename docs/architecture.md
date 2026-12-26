@@ -194,6 +194,7 @@ Seriesgate has zero hard dependency on any external control plane:
     When the server rolls back to that revision, the next heartbeat reports
     matching desired and applied hashes and clears the reload error. TOML
     diagnostics report a byte offset without quoting credentials.
+  - Startup disk-cache recovery (`<cache_dir>/last-good.toml`) uses atomic apply-before-commit semantics: `applied_hash` and `ETag` are committed only after `RuntimeState` initialization succeeds. If cached startup initialization fails (e.g. a temporarily missing pool CA mount), the disk-cache files are preserved, `applied_hash` and `ETag` stay unset, heartbeats report `reload_failed`, and subsequent polls retry the same revision without `If-None-Match` until the dependency recovers.
   - Invalid configs keep the last known good configuration active and report `reload_failed` with diagnostics; control-plane outages preserve cached configuration indefinitely.
   - `POST <control_plane>/heartbeat` reports `applied_hash`, reload status, upstream pool health, directory/IdP cache health, and bounded routed/denied/backfeed counters for rollout guardrails.
   - Secrets (LDAP bind passwords, OIDC client secrets, upstream credentials) are resolved by reference at delivery time rather than committed to Git or ConfigMaps.
