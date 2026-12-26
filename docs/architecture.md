@@ -120,7 +120,7 @@ A pluggable `IdentityResolver` resolves principal -> group sets from:
   - **NetIQ eDirectory:** user search `(cn=%s)` reading multi-valued `groupMembership` DNs directly on the user object.
   - **Active Directory:** `(sAMAccountName=%s)` / `(userPrincipalName=%s)` reading `memberOf` and optional `LDAP_MATCHING_RULE_IN_CHAIN` (`1.2.840.113556.1.4.1941`).
   - **OpenLDAP / POSIX:** `memberOf` overlay or reverse `(&(objectClass=groupOfNames)(member=<userDN>))` / `memberUid`.
-- Hardening: strict RFC 4515 filter escaping, custom CA bundle TLS verification, bounded connection pool, short-TTL positive and negative caches, and **fail-closed** behavior when the directory is unreachable for uncached principals.
+- Hardening: Unicode-preserving RFC 4515 filter escaping (preserving UTF-8 characters across principal and reverse-membership DN lookups while escaping `\`, `*`, `(`, `)`, and NUL), custom CA bundle TLS verification, bounded connection pool, short-TTL positive and negative caches, and **fail-closed** behavior when the directory is unreachable for uncached principals.
 
 ### 3.3 DNF Policy Algebra & Safe PromQL Rewriting
 
