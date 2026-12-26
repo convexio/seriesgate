@@ -105,8 +105,7 @@ impl LdapGroupResolver {
             .success()
             .map_err(|err| IdentityError::Ldap(format!("bind rejected: {err}")))?;
 
-        let escaped_user = escape_ldap_filter(principal);
-        let user_filter = self.cfg.user_filter.replace("{username}", &escaped_user);
+        let user_filter = build_user_filter(&self.cfg.user_filter, principal);
 
         let result = match self.cfg.schema {
             LdapSchema::Edirectory => {
@@ -145,8 +144,7 @@ impl LdapGroupResolver {
 
                 if self.cfg.nested_groups {
                     let group_base = self.cfg.group_base_dn.as_deref().unwrap_or(&self.cfg.user_base_dn);
-                    let escaped_dn = escape_ldap_filter(&se.dn);
-                    let filter = format!("(&(objectClass=group)(member:1.2.840.113556.1.4.1941:={escaped_dn}))");
+                    let filter = build_ad_nested_group_filter(&se.dn);
                     let (group_entries, _) = ldap
                         .search(group_base, Scope::Subtree, &filter, ["dn"])
                         .await
@@ -174,9 +172,7 @@ impl LdapGroupResolver {
                 let se = SearchEntry::construct(entry);
 
                 if let Some(group_base) = self.cfg.group_base_dn.as_deref() {
-                    let escaped_dn = escape_ldap_filter(&se.dn);
-                    let tpl = self.cfg.group_filter.as_deref().unwrap_or("(&(objectClass=groupOfNames)(member={user_dn}))");
-                    let filter = tpl.replace("{user_dn}", &escaped_dn).replace("{username}", &escaped_user);
+                    let filter = build_openldap_group_filter(self.cfg.group_filter.as_deref(), &se.dn, principal);
                     let (group_entries, _) = ldap
                         .search(group_base, Scope::Subtree, &filter, ["dn", "cn"])
                         .await
@@ -229,18 +225,110 @@ impl GroupResolver for LdapGroupResolver {
     }
 }
 
-/// Escape an untrusted string for safe interpolation into an RFC 4515 LDAP search filter.
+const DEFAULT_OPENLDAP_GROUP_FILTER: &str = "(&(objectClass=groupOfNames)(member={user_dn}))";
+
+fn build_user_filter(template: &str, principal: &str) -> String {
+    let escaped_user = escape_ldap_filter(principal);
+    template.replace("{username}", &escaped_user)
+}
+
+fn build_ad_nested_group_filter(user_dn: &str) -> String {
+    let escaped_dn = escape_ldap_filter(user_dn);
+    format!("(&(objectClass=group)(member:1.2.840.113556.1.4.1941:={escaped_dn}))")
+}
+
+fn build_openldap_group_filter(template: Option<&str>, user_dn: &str, principal: &str) -> String {
+    let escaped_dn = escape_ldap_filter(user_dn);
+    let escaped_user = escape_ldap_filter(principal);
+    let tpl = template.unwrap_or(DEFAULT_OPENLDAP_GROUP_FILTER);
+    tpl.replace("{user_dn}", &escaped_dn).replace("{username}", &escaped_user)
+}
+
+/// Escape an untrusted string per RFC 4515 §3 for safe interpolation into an LDAP search filter,
+/// preserving ordinary Unicode characters while escaping the five reserved filter characters.
 pub fn escape_ldap_filter(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        match byte {
-            b'\\' => out.push_str(r"\5c"),
-            b'*' => out.push_str(r"\2a"),
-            b'(' => out.push_str(r"\28"),
-            b')' => out.push_str(r"\29"),
-            0x00 => out.push_str(r"\00"),
-            _ => out.push(byte as char),
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str(r"\5c"),
+            '*' => out.push_str(r"\2a"),
+            '(' => out.push_str(r"\28"),
+            ')' => out.push_str(r"\29"),
+            '\0' => out.push_str(r"\00"),
+            c => out.push(c),
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_unicode_principals_in_filter_escaping_and_user_filter() {
+        assert_eq!(escape_ldap_filter("Renée"), "Renée");
+        assert_ne!(escape_ldap_filter("Renée"), "RenÃ©e");
+        assert_eq!(escape_ldap_filter("Müller"), "Müller");
+        assert_eq!(escape_ldap_filter("山田太郎"), "山田太郎");
+        assert_eq!(escape_ldap_filter("Αλέξης"), "Αλέξης");
+
+        assert_eq!(build_user_filter("(cn={username})", "Renée"), "(cn=Renée)");
+        assert_eq!(build_user_filter("(sAMAccountName={username})", "Müller"), "(sAMAccountName=Müller)");
+        assert_eq!(build_user_filter("(uid={username})", "山田太郎"), "(uid=山田太郎)");
+    }
+
+    #[test]
+    fn preserves_unicode_dns_in_ad_nested_and_openldap_group_filters() {
+        let renee_dn = "cn=Renée,ou=users,dc=example,dc=org";
+        assert_eq!(build_ad_nested_group_filter(renee_dn), "(&(objectClass=group)(member:1.2.840.113556.1.4.1941:=cn=Renée,ou=users,dc=example,dc=org))");
+
+        let mueller_dn = "cn=Müller (Ops),ou=users,dc=example,dc=org";
+        assert_eq!(
+            build_ad_nested_group_filter(mueller_dn),
+            r"(&(objectClass=group)(member:1.2.840.113556.1.4.1941:=cn=Müller \28Ops\29,ou=users,dc=example,dc=org))"
+        );
+
+        assert_eq!(build_openldap_group_filter(None, renee_dn, "Renée"), "(&(objectClass=groupOfNames)(member=cn=Renée,ou=users,dc=example,dc=org))");
+
+        let cjk_dn = "cn=山田太郎,ou=users,dc=example,dc=org";
+        let custom_tpl = "(&(objectClass=groupOfNames)(|(member={user_dn})(memberUid={username})))";
+        assert_eq!(
+            build_openldap_group_filter(Some(custom_tpl), cjk_dn, "山田太郎"),
+            "(&(objectClass=groupOfNames)(|(member=cn=山田太郎,ou=users,dc=example,dc=org)(memberUid=山田太郎)))"
+        );
+
+        assert_eq!(
+            build_openldap_group_filter(Some("(&(objectClass=posixGroup)(memberUid={username}))"), mueller_dn, "Müller"),
+            "(&(objectClass=posixGroup)(memberUid=Müller))"
+        );
+    }
+
+    #[test]
+    fn escapes_reserved_chars_and_injection_payloads_while_preserving_unicode() {
+        let mixed = "Renée\\*(Müller)\0";
+        let escaped_mixed = escape_ldap_filter(mixed);
+        assert_eq!(escaped_mixed, r"Renée\5c\2a\28Müller\29\00");
+        assert!(!escaped_mixed.contains('*'));
+        assert!(!escaped_mixed.contains('('));
+        assert!(!escaped_mixed.contains(')'));
+        assert!(!escaped_mixed.contains('\0'));
+
+        let cjk_injection = "山田*)(uid=*";
+        assert_eq!(escape_ldap_filter(cjk_injection), r"山田\2a\29\28uid=\2a");
+
+        let injection = "*)(uid=*";
+        assert_eq!(escape_ldap_filter(injection), r"\2a\29\28uid=\2a");
+        assert_eq!(build_user_filter("(uid={username})", injection), r"(uid=\2a\29\28uid=\2a)");
+
+        let hostile_dn = "cn=Renée\\*,(ou=users)\0,dc=example,dc=org";
+        assert_eq!(
+            build_ad_nested_group_filter(hostile_dn),
+            r"(&(objectClass=group)(member:1.2.840.113556.1.4.1941:=cn=Renée\5c\2a,\28ou=users\29\00,dc=example,dc=org))"
+        );
+        assert_eq!(
+            build_openldap_group_filter(None, hostile_dn, "Renée"),
+            r"(&(objectClass=groupOfNames)(member=cn=Renée\5c\2a,\28ou=users\29\00,dc=example,dc=org))"
+        );
+    }
 }
