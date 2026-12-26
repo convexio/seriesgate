@@ -88,7 +88,8 @@ tests/e2e/verify.sh
 ## Local Development
 
 ```sh
-mise run check   # rustfmt, clippy, cargo-deny, and nextest
+mise run check   # public hygiene, docs site, rustfmt, clippy, cargo-deny, and nextest
+mise run chart   # offline Helm chart lint, unit tests, and schema validation
 mise run test    # cargo nextest run --workspace --locked
 mise run build   # release binary
 ```

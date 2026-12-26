@@ -33,6 +33,9 @@ jobs:
           fetch_depth: "50"
 
       - name: Check public repository hygiene
+        env:
+          CI_KIT_RAW_URL: ${{ github.server_url }}/ops/ci-kit/raw/branch/main
+          REPO_TOKEN: ${{ github.token }}
         run: bash scripts/check-public-hygiene.sh
 
       - name: Plan verified-tree reuse
