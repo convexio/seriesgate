@@ -335,13 +335,21 @@ async fn handle_healthz() -> impl IntoResponse {
 }
 
 async fn handle_readyz(State(state): State<Arc<AppState>>) -> Response {
-    let runtime = state.runtime();
-    let pool_count = runtime.config.pools.len();
-    if pool_count == 0 {
+    let mode = state.serving_mode();
+    let pool_count = state.runtime().config.pools.len();
+    if mode.requires_http_pools() && pool_count == 0 {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::CONTENT_TYPE, "application/json")],
             json!({"status": "not_ready", "reason": "no upstream pools configured"}).to_string(),
+        )
+            .into_response();
+    }
+    if mode.requires_store_filter() && !state.is_store_filter_ready() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(header::CONTENT_TYPE, "application/json")],
+            json!({"status": "not_ready", "reason": "store_filter listener not initialized"}).to_string(),
         )
             .into_response();
     }

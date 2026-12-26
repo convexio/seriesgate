@@ -73,6 +73,18 @@ tests:
             containerPort: 10901
             protocol: TCP
         template: deployment.yaml
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet.path
+          value: /healthz
+        template: deployment.yaml
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet.path
+          value: /readyz
+        template: deployment.yaml
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet.port
+          value: metrics
+        template: deployment.yaml
       - contains:
           path: spec.template.spec.containers[0].volumeMounts
           content:
