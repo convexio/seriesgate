@@ -12,9 +12,9 @@ pub mod secrets;
 
 pub use config::{
     AccessPolicy, AggregateAction, AggregateRule, AggregationOp, AggregatorConfig, AlertingAuthConfig, AuthConfig, AuthMode, BackfeedConfig, BackfeedDedupMode,
-    BackfeedRoute, Config, ConfigError, DEFAULT_TLS_RELOAD_INTERVAL_SECS, GuardrailsConfig, LdapConfig, LdapSchema, MetricType, OidcConfig, PoolConfig,
-    RemoteConfig, ResolvedAccess, RoutePredicate, RouteRule, ServerTlsConfig, SplitConfig, StoreFilterConfig, TrustedHeaderConfig, UpstreamTlsConfig,
-    UsageConfig,
+    BackfeedRoute, Config, ConfigError, DEFAULT_TLS_RELOAD_INTERVAL_SECS, GuardrailsConfig, LdapConfig, LdapSchema, ListenerSettings, MetricType, OidcConfig,
+    PoolConfig, RemoteConfig, ResolvedAccess, RoutePredicate, RouteRule, ServerTlsConfig, SplitConfig, StoreFilterConfig, TrustedHeaderConfig,
+    UpstreamTlsConfig, UsageConfig,
 };
 pub use dnf::{ConjunctiveClause, DnfPolicy, PruneOutcome};
 pub use duration::{DurationError, PromDuration};
@@ -253,5 +253,103 @@ require_client_cert = true
 "#;
         let err = Config::from_toml_str(missing_ca).expect_err("require_client_cert without CA must fail");
         assert!(err.to_string().contains("store_filter.tls.client_ca_file"));
+    }
+
+    #[test]
+    fn listener_settings_diff_allows_hot_reloadable_changes_and_flags_restart_required_fields() {
+        let base = Config::from_toml_str(FULL_EXAMPLE).unwrap();
+        let bound = ListenerSettings::from_config(&base);
+        assert!(bound.diff(&base).is_empty());
+
+        // Hot-reloadable fields (pools, routes, policies, auth, ldap, backfeed, usage, aggregator, disabled store_filter)
+        // must produce an empty restart-required diff.
+        let mut hot = base.clone();
+        hot.pools.get_mut("operational").unwrap().url = "http://thanos-qfe-ops-v2.example.internal:9090".to_owned();
+        hot.policies.pop();
+        hot.global_deny.insert("secret".to_owned(), "!=true".to_owned());
+        hot.backfeed.enabled = false;
+        hot.usage.enabled = true;
+        hot.store_filter = Some(StoreFilterConfig {
+            enabled: false,
+            listen: "127.0.0.1:19999".to_owned(),
+            upstream_url: "http://unused.example.internal:10901".to_owned(),
+            groups_header: "x-seriesgate-groups".to_owned(),
+            folder_header: "x-seriesgate-folder".to_owned(),
+            static_groups: Vec::new(),
+            tls: None,
+            upstream_tls: None,
+        });
+        assert!(base.restart_required_diff(&hot).is_empty(), "hot-reloadable changes must not require restart");
+
+        // Changing listen, metrics_listen, toggling [tls], and enabling [store_filter] must be flagged.
+        let mut changed = base.clone();
+        changed.listen = "0.0.0.0:9990".to_owned();
+        changed.metrics_listen = "0.0.0.0:9991".to_owned();
+        changed.tls = Some(ServerTlsConfig {
+            cert_file: "/etc/tls/server.crt".to_owned(),
+            key_file: "/etc/tls/server.key".to_owned(),
+            client_ca_file: None,
+            require_client_cert: false,
+            reload_interval: None,
+        });
+        changed.store_filter = Some(StoreFilterConfig {
+            enabled: true,
+            listen: "0.0.0.0:10901".to_owned(),
+            upstream_url: "http://thanos-store.example.internal:10901".to_owned(),
+            groups_header: "x-seriesgate-groups".to_owned(),
+            folder_header: "x-seriesgate-folder".to_owned(),
+            static_groups: Vec::new(),
+            tls: None,
+            upstream_tls: None,
+        });
+        assert_eq!(base.restart_required_diff(&changed), vec!["listen", "metrics_listen", "tls", "store_filter.enabled"]);
+
+        // Equivalent default TLS reload_interval (None vs explicit 30s) must NOT trigger drift,
+        // while structural TLS and enabled StoreAPI listener/transport changes must all be flagged.
+        let mut tls_equiv = changed.clone();
+        tls_equiv.tls.as_mut().unwrap().reload_interval = Some(PromDuration::from_secs(DEFAULT_TLS_RELOAD_INTERVAL_SECS));
+        assert!(changed.restart_required_diff(&tls_equiv).is_empty());
+
+        let mut structural = changed.clone();
+        let tls = structural.tls.as_mut().unwrap();
+        tls.cert_file = "/etc/tls/new.crt".to_owned();
+        tls.require_client_cert = true;
+        tls.client_ca_file = Some("/etc/tls/ca.crt".to_owned());
+        tls.reload_interval = Some(PromDuration::from_secs(60));
+        let sf = structural.store_filter.as_mut().unwrap();
+        sf.listen = "0.0.0.0:10902".to_owned();
+        sf.upstream_url = "https://thanos-store-2.example.internal:10901".to_owned();
+        sf.groups_header = "x-custom-groups".to_owned();
+        sf.folder_header = "x-custom-folder".to_owned();
+        sf.static_groups = vec!["cn=g-ops".to_owned()];
+        sf.tls = Some(ServerTlsConfig {
+            cert_file: "/etc/tls/store.crt".to_owned(),
+            key_file: "/etc/tls/store.key".to_owned(),
+            client_ca_file: None,
+            require_client_cert: false,
+            reload_interval: None,
+        });
+        sf.upstream_tls = Some(UpstreamTlsConfig {
+            ca_file: Some("/etc/tls/ca.crt".to_owned()),
+            client_cert_file: None,
+            client_key_file: None,
+            server_name: Some("thanos-store-2.example.internal".to_owned()),
+        });
+        assert_eq!(
+            changed.restart_required_diff(&structural),
+            vec![
+                "tls.cert_file",
+                "tls.client_ca_file",
+                "tls.require_client_cert",
+                "tls.reload_interval",
+                "store_filter.listen",
+                "store_filter.upstream_url",
+                "store_filter.groups_header",
+                "store_filter.folder_header",
+                "store_filter.static_groups",
+                "store_filter.tls",
+                "store_filter.upstream_tls",
+            ]
+        );
     }
 }

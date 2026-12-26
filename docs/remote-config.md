@@ -53,18 +53,29 @@ client_key_file = "/etc/seriesgate/mtls/client.key"
   1. Seriesgate computes the lowercase hex SHA-256 of the response bytes (`applied_hash`).
   2. If the digest equals the currently active configuration, no reload occurs.
   3. Otherwise, the TOML document is parsed and validated in memory by `seriesgate-core` (including all regexes, pool references, policy bindings, and backfeed allowlists). If the delivered document omits `[remote]`, Seriesgate preserves its bootstrap `[remote]` block so the proxy can never orphan itself.
-  4. A new `RuntimeState` (HTTP pool clients, caller verifier, LDAPS resolver, backfeed bridge) is initialized before swapping atomically via `ArcSwap`.
-  5. On success, the artifact is persisted atomically (`temp + rename`) to `<cache_dir>/last-good.toml` and `<cache_dir>/last-good.sha256`.
-  6. On any parse, validation, or initialization error, **the last-known-good configuration remains active** and the next heartbeat reports `status = "reload_failed"` with `last_error`.
+  4. Seriesgate checks startup-bound listener and transport settings against the bound bootstrap configuration (`ListenerSettings::diff`). If any restart-required field changed, the revision is **rejected fail-closed** before swapping runtime state or overwriting the disk cache, and heartbeats report `status = "reload_failed"`, `restart_required = true`, and `pending_restart_fields = [...]`.
+  5. Otherwise, a new `RuntimeState` (HTTP pool clients, caller verifier, LDAPS resolver, backfeed bridge, aggregator, and StoreAPI LBAC policy snapshot) is initialized before swapping atomically via `ArcSwap`.
+  6. On success, the artifact is persisted atomically (`temp + rename`) to `<cache_dir>/last-good.toml` and `<cache_dir>/last-good.sha256`.
+  7. On any parse, validation, listener-drift, or initialization error, **the last-known-good configuration remains active** and the next heartbeat reports `status = "reload_failed"` with `last_error`.
 - **Non-2xx / Network Error**: The last-known-good configuration remains active indefinitely. Control-plane outages never interrupt live Grafana queries or alert backfeeds. On process restart during an outage, Seriesgate bootstraps from `<cache_dir>/last-good.toml`.
+
+### Hot-Reloadable vs. Restart-Required Settings
+
+Seriesgate binds network sockets and TLS/gRPC transport listeners once at process startup from the local bootstrap configuration. Subsequent remote pulls and `SIGHUP` reloads atomically swap only runtime routing, identity, policy, and pipeline state:
+
+| Category | Configuration Scope | Activation Path |
+| :--- | :--- | :--- |
+| **Hot-reloadable** | `[pools.*]`, `[[routes]]`, `[split]`, `[[policies]]`, `[global_deny]` (both HTTP proxy and StoreAPI gRPC LBAC filter), `[auth]`, `[ldap]`, `[guardrails]`, `[backfeed]`, `[usage]`, `[aggregator]` | Atomic in-place `ArcSwap` reload on remote pull or `SIGHUP` (zero downtime). |
+| **Live PEM content reload** | File contents at already-configured `[tls]` / `[store_filter.tls]` `cert_file`, `key_file`, `client_ca_file` paths | Zero-downtime background polling (`reload_interval`, default `30s`) and `SIGHUP` without changing TOML paths. |
+| **Restart-required** | `listen`, `metrics_listen`, enabling/disabling or altering `[tls]` (`cert_file`, `key_file`, `client_ca_file`, `require_client_cert`, `reload_interval`), enabling/disabling `[store_filter]`, or altering an enabled `[store_filter]` (`listen`, `upstream_url`, `groups_header`, `folder_header`, `static_groups`, `[store_filter.tls]`, `[store_filter.upstream_tls]`) | Rejected fail-closed on hot-reload (`status = "reload_failed"`, `restart_required = true`, `pending_restart_fields`). Update bootstrap configuration and restart the process (e.g. rolling restart in Kubernetes) to activate. |
 
 ### Startup Disk-Cache Recovery Semantics
 When `cache_dir` contains a previously persisted `<cache_dir>/last-good.toml`, Seriesgate treats it as a **candidate** during startup rather than immediately committing its cursor:
 
-1. Seriesgate parses, validates, and initializes a full `RuntimeState` from the cached artifact (preserving the bootstrap `[remote]` block if omitted) before atomically swapping it into the live proxy.
-2. **Commit-after-apply invariant:** `applied_hash`, `desired_hash`, and the conditional-GET `ETag` are committed **only after** runtime initialization and swap succeed.
-3. **Failure preservation & self-healing:** If reading, parsing, validating, or initializing the cached artifact fails (for example, a referenced pool `ca_file` or secret mount is temporarily absent at pod startup), Seriesgate retains the bootstrap runtime, **preserves the disk-cache files on disk** for offline cold-restart continuity, leaves `applied_hash` and `ETag` unset (`null`), and records `desired_hash` with `status = "reload_failed"` and `last_error` (or `status = "degraded"` on a disk read error).
-4. Because `ETag` and `applied_hash` remain unset after a failed cached startup, subsequent polls omit `If-None-Match` and will not short-circuit on `304 Not Modified` or identical response bytes. Once the missing dependency recovers, the next `200 OK` poll serving the same revision initializes and swaps the runtime once, commits `applied_hash` and `ETag`, and transitions heartbeats to `status = "healthy"`.
+1. Seriesgate parses, validates, checks startup-bound `ListenerSettings` against the current bootstrap config, and initializes a full `RuntimeState` from the cached artifact (preserving the bootstrap `[remote]` block if omitted) before atomically swapping it into the live proxy.
+2. **Commit-after-apply invariant:** `applied_hash`, `desired_hash`, and the conditional-GET `ETag` are committed **only after** listener compatibility checks, runtime initialization, and swap succeed.
+3. **Failure preservation & self-healing:** If reading, parsing, validating, listener-boundary checking, or initializing the cached artifact fails (for example, a referenced pool `ca_file` is temporarily absent at pod startup, or a cached artifact enables `[store_filter]` while the bootstrap config still disables it), Seriesgate retains the bootstrap runtime, **preserves the disk-cache files on disk** for offline cold-restart continuity, leaves `applied_hash` and `ETag` unset (`null`), and records `desired_hash` with `status = "reload_failed"`, `last_error`, and—for listener mismatches—`restart_required = true` with `pending_restart_fields` (or `status = "degraded"` on a disk read error).
+4. Because `ETag` and `applied_hash` remain unset after a failed cached startup, subsequent polls omit `If-None-Match` and will not short-circuit on `304 Not Modified` or identical response bytes. Once the missing dependency recovers (or the process restarts with matching bootstrap listener settings, or the control plane rolls back to a compatible revision), the next poll or startup applies cleanly, commits `applied_hash` and `ETag`, clears `restart_required` / `pending_restart_fields`, and transitions heartbeats to `status = "healthy"`.
 
 ---
 
@@ -87,6 +98,7 @@ When `cache_dir` contains a previously persisted `<cache_dir>/last-good.toml`, S
   "desired_hash": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
   "status": "healthy",
   "last_error": null,
+  "restart_required": false,
   "uptime_secs": 3600,
   "pools": 3,
   "policies": 12,
@@ -99,9 +111,20 @@ When `cache_dir` contains a previously persisted `<cache_dir>/last-good.toml`, S
 }
 ```
 
+When a revision is rejected because startup-bound listener or transport settings changed, `status` is `"reload_failed"`, `restart_required` is `true`, and `pending_restart_fields` lists the exact fields requiring a restart (omitted when empty):
+
+```json
+{
+  "status": "reload_failed",
+  "last_error": "restart required: listener settings changed (listen, store_filter.enabled)",
+  "restart_required": true,
+  "pending_restart_fields": ["listen", "store_filter.enabled"]
+}
+```
+
 ### Status Values
-- `healthy`: Last poll succeeded (`200` applied or `304 Not Modified`).
-- `reload_failed`: Latest delivered or cached startup artifact (`desired_hash`) failed validation or runtime initialization; `applied_hash` remains on the last-known-good artifact (`null` if no remote artifact has been applied yet) and `last_error` carries diagnostics for rollout guardrails.
+- `healthy`: Last poll succeeded (`200` applied or `304 Not Modified`); `restart_required` is `false`.
+- `reload_failed`: Latest delivered or cached startup artifact (`desired_hash`) failed validation, runtime initialization, or startup-bound listener compatibility checks; `applied_hash` remains on the last-known-good artifact (`null` if no remote artifact has been applied yet), `last_error` carries diagnostics, and `restart_required` / `pending_restart_fields` indicate when a process restart with updated bootstrap configuration is required.
 - `degraded`: Control plane was unreachable or returned a non-2xx/304 status; `applied_hash` remains active.
 
 ---

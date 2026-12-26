@@ -773,6 +773,119 @@ pub struct ResolvedAccess {
     pub admin_endpoints: bool,
 }
 
+/// Snapshot of startup-bound listener and transport settings that require a process restart
+/// to activate and cannot be changed via in-place `ArcSwap` hot-reload.
+///
+/// Note that the *contents* of already-configured TLS PEM files (`cert_file`, `key_file`,
+/// `client_ca_file`) remain live-reloaded on disk without restarting; changing structural
+/// `[tls]` settings or toggling TLS on/off requires a restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListenerSettings {
+    pub listen: String,
+    pub metrics_listen: String,
+    pub tls: Option<ServerTlsConfig>,
+    pub store_filter: Option<StoreFilterConfig>,
+}
+
+impl ListenerSettings {
+    /// Capture the startup-bound listener settings from a validated [`Config`].
+    ///
+    /// Both `store_filter = None` and `store_filter = Some(StoreFilterConfig { enabled: false, .. })`
+    /// normalize to `None` so disabled StoreAPI filter blocks never trigger spurious drift.
+    pub fn from_config(cfg: &Config) -> Self {
+        Self {
+            listen: cfg.listen.clone(),
+            metrics_listen: cfg.metrics_listen.clone(),
+            tls: cfg.tls.clone(),
+            store_filter: cfg.store_filter.clone().filter(|sf| sf.enabled),
+        }
+    }
+
+    /// Return a deterministic list of startup-bound listener/transport fields in `candidate`
+    /// that differ from the bound [`ListenerSettings`] and therefore require a process restart.
+    pub fn diff(&self, candidate: &Config) -> Vec<String> {
+        let mut changed = Vec::new();
+        if self.listen != candidate.listen {
+            changed.push("listen".to_owned());
+        }
+        if self.metrics_listen != candidate.metrics_listen {
+            changed.push("metrics_listen".to_owned());
+        }
+        diff_server_tls("tls", self.tls.as_ref(), candidate.tls.as_ref(), &mut changed);
+
+        let candidate_sf = candidate.store_filter.as_ref().filter(|sf| sf.enabled);
+        match (self.store_filter.as_ref(), candidate_sf) {
+            (None, None) => {}
+            (Some(_), None) | (None, Some(_)) => changed.push("store_filter.enabled".to_owned()),
+            (Some(a), Some(b)) => {
+                if a.listen != b.listen {
+                    changed.push("store_filter.listen".to_owned());
+                }
+                if a.upstream_url != b.upstream_url {
+                    changed.push("store_filter.upstream_url".to_owned());
+                }
+                if a.groups_header != b.groups_header {
+                    changed.push("store_filter.groups_header".to_owned());
+                }
+                if a.folder_header != b.folder_header {
+                    changed.push("store_filter.folder_header".to_owned());
+                }
+                if a.static_groups != b.static_groups {
+                    changed.push("store_filter.static_groups".to_owned());
+                }
+                diff_server_tls("store_filter.tls", a.tls.as_ref(), b.tls.as_ref(), &mut changed);
+                diff_upstream_tls("store_filter.upstream_tls", a.upstream_tls.as_ref(), b.upstream_tls.as_ref(), &mut changed);
+            }
+        }
+        changed
+    }
+}
+
+fn diff_server_tls(prefix: &str, bound: Option<&ServerTlsConfig>, candidate: Option<&ServerTlsConfig>, changed: &mut Vec<String>) {
+    match (bound, candidate) {
+        (None, None) => {}
+        (Some(_), None) | (None, Some(_)) => changed.push(prefix.to_owned()),
+        (Some(a), Some(b)) => {
+            if a.cert_file != b.cert_file {
+                changed.push(format!("{prefix}.cert_file"));
+            }
+            if a.key_file != b.key_file {
+                changed.push(format!("{prefix}.key_file"));
+            }
+            if a.client_ca_file != b.client_ca_file {
+                changed.push(format!("{prefix}.client_ca_file"));
+            }
+            if a.require_client_cert != b.require_client_cert {
+                changed.push(format!("{prefix}.require_client_cert"));
+            }
+            if a.effective_reload_interval() != b.effective_reload_interval() {
+                changed.push(format!("{prefix}.reload_interval"));
+            }
+        }
+    }
+}
+
+fn diff_upstream_tls(prefix: &str, bound: Option<&UpstreamTlsConfig>, candidate: Option<&UpstreamTlsConfig>, changed: &mut Vec<String>) {
+    match (bound, candidate) {
+        (None, None) => {}
+        (Some(_), None) | (None, Some(_)) => changed.push(prefix.to_owned()),
+        (Some(a), Some(b)) => {
+            if a.ca_file != b.ca_file {
+                changed.push(format!("{prefix}.ca_file"));
+            }
+            if a.client_cert_file != b.client_cert_file {
+                changed.push(format!("{prefix}.client_cert_file"));
+            }
+            if a.client_key_file != b.client_key_file {
+                changed.push(format!("{prefix}.client_key_file"));
+            }
+            if a.server_name != b.server_name {
+                changed.push(format!("{prefix}.server_name"));
+            }
+        }
+    }
+}
+
 impl Config {
     /// Parse and validate a Seriesgate TOML configuration string.
     pub fn from_toml_str(input: &str) -> Result<Self, ConfigError> {
@@ -1026,6 +1139,12 @@ impl Config {
         }
 
         Ok(())
+    }
+
+    /// Return startup-bound listener or transport fields that differ between `self` and
+    /// `candidate` and therefore require a process restart rather than an in-place hot-reload.
+    pub fn restart_required_diff(&self, candidate: &Config) -> Vec<String> {
+        ListenerSettings::from_config(self).diff(candidate)
     }
 
     /// Resolve effective LBAC access for a set of interactive user groups.

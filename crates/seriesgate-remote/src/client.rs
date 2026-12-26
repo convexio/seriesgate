@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use http::{StatusCode, header};
 use secrecy::{ExposeSecret, SecretString};
-use seriesgate_core::{Config, RemoteConfig};
+use seriesgate_core::{Config, ListenerSettings, RemoteConfig};
 use seriesgate_identity::tls::build_reqwest_client_with_mtls;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
@@ -23,6 +23,9 @@ pub enum PollOutcome {
     NotModified,
     /// Fetched, validated, and applied a new configuration atomically.
     Applied { sha256: String },
+    /// Fetched configuration modified startup-bound listener or transport settings that require
+    /// a process restart; rejected fail-closed and last-known-good retained.
+    RestartRequired { sha256: String, fields: Vec<String>, error: String },
     /// Fetched configuration failed parsing, validation, or runtime initialization; last-known-good retained.
     ValidationFailed { sha256: String, error: String },
     /// Control plane was unreachable or returned a non-2xx/304 status; last-known-good retained.
@@ -36,6 +39,9 @@ pub enum CachedStartupOutcome {
     None,
     /// Cached configuration parsed, passed `apply_fn`, and committed its digest and ETag.
     Applied { sha256: String },
+    /// Cached configuration disagrees with the startup-bound bootstrap listener settings and
+    /// requires updating bootstrap config and restarting; `applied_hash` and `etag` remain uncommitted.
+    RestartRequired { sha256: String, fields: Vec<String>, error: String },
     /// Reading, parsing, validating, or initializing the cached configuration failed;
     /// `applied_hash` and `etag` remain uncommitted so subsequent polls can retry recovery.
     Failed { sha256: Option<String>, error: String },
@@ -60,6 +66,8 @@ struct SyncState {
     desired_hash: Option<String>,
     status: RemoteStatus,
     last_error: Option<String>,
+    restart_required: bool,
+    pending_restart_fields: Vec<String>,
 }
 
 /// Open HTTP remote-configuration pull and heartbeat client.
@@ -71,6 +79,7 @@ pub struct RemoteClient {
     version: String,
     client: reqwest::Client,
     disk_cache: Option<DiskCache>,
+    bound_listeners: Option<ListenerSettings>,
     started_at: Instant,
     state: RwLock<SyncState>,
 }
@@ -99,9 +108,27 @@ impl RemoteClient {
             version: version.into(),
             client,
             disk_cache,
+            bound_listeners: None,
             started_at: Instant::now(),
-            state: RwLock::new(SyncState { etag: None, applied_hash: None, desired_hash: None, status: RemoteStatus::Healthy, last_error: None }),
+            state: RwLock::new(SyncState {
+                etag: None,
+                applied_hash: None,
+                desired_hash: None,
+                status: RemoteStatus::Healthy,
+                last_error: None,
+                restart_required: false,
+                pending_restart_fields: Vec::new(),
+            }),
         })
+    }
+
+    /// Enforce startup-bound listener settings against cached and pulled remote configurations.
+    ///
+    /// Any revision that changes startup-bound listener or transport settings is rejected
+    /// fail-closed with `restart_required = true` rather than falsely acknowledged as applied.
+    pub fn with_bound_listeners(mut self, bound_listeners: ListenerSettings) -> Self {
+        self.bound_listeners = Some(bound_listeners);
+        self
     }
 
     pub fn config(&self) -> &RemoteConfig {
@@ -159,6 +186,16 @@ impl RemoteClient {
             parsed.remote = Some(self.cfg.clone());
         }
 
+        if let Some(bound) = &self.bound_listeners {
+            let changed = bound.diff(&parsed);
+            if !changed.is_empty() {
+                let msg = format!("restart required: listener settings changed ({})", changed.join(", "));
+                warn!(sha256 = %cached.sha256, fields = ?changed, "ignoring cached remote config with restart-required listener changes");
+                self.record_restart_required(cached.sha256.clone(), changed.clone(), msg.clone()).await;
+                return CachedStartupOutcome::RestartRequired { sha256: cached.sha256, fields: changed, error: msg };
+            }
+        }
+
         if let Err(err) = apply_fn(parsed) {
             self.record_validation_error(cached.sha256.clone(), err.clone()).await;
             return CachedStartupOutcome::Failed { sha256: Some(cached.sha256), error: err };
@@ -171,6 +208,8 @@ impl RemoteClient {
             guard.etag = Some(cached.sha256.clone());
             guard.status = RemoteStatus::Healthy;
             guard.last_error = None;
+            guard.restart_required = false;
+            guard.pending_restart_fields.clear();
         }
 
         CachedStartupOutcome::Applied { sha256: cached.sha256 }
@@ -224,6 +263,8 @@ impl RemoteClient {
             guard.desired_hash = applied_hash;
             guard.status = RemoteStatus::Healthy;
             guard.last_error = None;
+            guard.restart_required = false;
+            guard.pending_restart_fields.clear();
             return PollOutcome::NotModified;
         }
         if !status.is_success() {
@@ -248,9 +289,11 @@ impl RemoteClient {
             let mut guard = self.state.write().await;
             guard.desired_hash = Some(sha.clone());
             guard.etag = resp_etag.or(Some(sha));
-            if guard.status != RemoteStatus::Healthy {
+            if guard.status != RemoteStatus::Healthy || guard.restart_required {
                 guard.status = RemoteStatus::Healthy;
                 guard.last_error = None;
+                guard.restart_required = false;
+                guard.pending_restart_fields.clear();
             }
             return PollOutcome::NotModified;
         }
@@ -267,6 +310,16 @@ impl RemoteClient {
         // Preserve bootstrap `[remote]` block if the delivered artifact omits it so we never orphan the proxy.
         if parsed.remote.is_none() {
             parsed.remote = Some(self.cfg.clone());
+        }
+
+        if let Some(bound) = &self.bound_listeners {
+            let changed = bound.diff(&parsed);
+            if !changed.is_empty() {
+                let msg = format!("restart required: listener settings changed ({})", changed.join(", "));
+                warn!(sha256 = %sha, fields = ?changed, "rejecting remote config with restart-required listener changes");
+                self.record_restart_required(sha.clone(), changed.clone(), msg.clone()).await;
+                return PollOutcome::RestartRequired { sha256: sha, fields: changed, error: msg };
+            }
         }
 
         if let Err(err) = apply_fn(parsed) {
@@ -287,6 +340,8 @@ impl RemoteClient {
             guard.etag = resp_etag.or_else(|| Some(sha.clone()));
             guard.status = RemoteStatus::Healthy;
             guard.last_error = None;
+            guard.restart_required = false;
+            guard.pending_restart_fields.clear();
         }
 
         info!(sha256 = %sha, instance_id = %self.instance_id, "applied remote seriesgate configuration");
@@ -307,6 +362,8 @@ impl RemoteClient {
             desired_hash: snapshot.desired_hash.clone(),
             status: snapshot.status,
             last_error: snapshot.last_error,
+            restart_required: snapshot.restart_required,
+            pending_restart_fields: snapshot.pending_restart_fields,
             uptime_secs: self.started_at.elapsed().as_secs(),
             pools,
             policies,
@@ -363,6 +420,12 @@ impl RemoteClient {
         (guard.applied_hash.clone(), guard.status, guard.last_error.clone())
     }
 
+    /// Snapshot current `restart_required` flag and pending restart field list.
+    pub async fn restart_status(&self) -> (bool, Vec<String>) {
+        let guard = self.state.read().await;
+        (guard.restart_required, guard.pending_restart_fields.clone())
+    }
+
     fn load_bearer_token(&self) -> Option<SecretString> {
         if let Some(path) = &self.cfg.bearer_token_file
             && let Ok(raw) = fs::read_to_string(path)
@@ -386,5 +449,16 @@ impl RemoteClient {
         guard.desired_hash = Some(desired_hash);
         guard.status = RemoteStatus::ReloadFailed;
         guard.last_error = Some(error);
+        guard.restart_required = false;
+        guard.pending_restart_fields.clear();
+    }
+
+    async fn record_restart_required(&self, desired_hash: String, fields: Vec<String>, error: String) {
+        let mut guard = self.state.write().await;
+        guard.desired_hash = Some(desired_hash);
+        guard.status = RemoteStatus::ReloadFailed;
+        guard.last_error = Some(error);
+        guard.restart_required = true;
+        guard.pending_restart_fields = fields;
     }
 }

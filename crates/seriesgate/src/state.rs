@@ -9,7 +9,7 @@ use std::sync::{Arc, RwLock};
 use arc_swap::{ArcSwap, Guard};
 use seriesgate_aggregate::AggregateEngine;
 use seriesgate_backfeed::BackfeedBridge;
-use seriesgate_core::Config;
+use seriesgate_core::{Config, ListenerSettings};
 use seriesgate_identity::tls::build_reqwest_client;
 use seriesgate_identity::{CallerVerifier, GroupResolver, LdapGroupResolver, NoopGroupResolver};
 
@@ -86,6 +86,8 @@ impl ServingMode {
 /// Top-level shared application state passed to Axum handlers.
 pub struct AppState {
     runtime: ArcSwap<RuntimeState>,
+    store_config: Arc<ArcSwap<Config>>,
+    bound_listeners: ListenerSettings,
     pub metrics: Arc<Metrics>,
     pub usage: Arc<UsageTracker>,
     aggregator: RwLock<Option<Arc<AggregateEngine>>>,
@@ -98,6 +100,8 @@ pub struct AppState {
 impl AppState {
     /// Create a new [`AppState`] backed by an optional on-disk config path for SIGHUP reload.
     pub fn new(initial: RuntimeState, config_path: Option<PathBuf>) -> Self {
+        let bound_listeners = ListenerSettings::from_config(&initial.config);
+        let store_config = Arc::new(ArcSwap::from_pointee(initial.config.clone()));
         let instance_id = initial
             .config
             .remote
@@ -113,6 +117,8 @@ impl AppState {
         };
         Self {
             runtime: ArcSwap::from_pointee(initial),
+            store_config,
+            bound_listeners,
             metrics: Arc::new(Metrics::new()),
             usage: Arc::new(UsageTracker::new()),
             aggregator: RwLock::new(agg),
@@ -121,6 +127,17 @@ impl AppState {
             serving_mode: ServingMode::Proxy,
             store_filter_ready: AtomicBool::new(false),
         }
+    }
+
+    /// Return the startup-bound listener settings captured at process initialization.
+    pub fn bound_listeners(&self) -> &ListenerSettings {
+        &self.bound_listeners
+    }
+
+    /// Return a shared hot-reloaded [`Config`] handle updated atomically on every [`Self::swap_runtime`],
+    /// used by the co-hosted or standalone Thanos StoreAPI gRPC LBAC filter.
+    pub fn store_config_handle(&self) -> Arc<ArcSwap<Config>> {
+        Arc::clone(&self.store_config)
     }
 
     /// Configure the active startup [`ServingMode`] evaluated by `/readyz`.
@@ -176,17 +193,27 @@ impl AppState {
                 *guard = None;
             }
         }
+        let next_store_cfg = Arc::new(next.config.clone());
         self.runtime.store(Arc::new(next));
+        self.store_config.store(next_store_cfg);
         // Wake usage flush loop so updated `usage.flush_interval` / `enabled` takes effect immediately.
         self.usage.urgent_notifier().notify_one();
     }
 
-    /// Reload configuration from disk, preserving the last-known-good state on any error.
+    /// Reload configuration from disk, preserving the last-known-good state on any error
+    /// or restart-required listener setting change.
     pub fn reload_from_disk(&self) -> Result<(), String> {
         let Some(path) = self.config_path.as_deref() else {
             return Err("no config path configured for reload".to_owned());
         };
-        match load_config_file(path).and_then(RuntimeState::from_config) {
+        let next = load_config_file(path).and_then(|cfg| {
+            let changed = self.bound_listeners.diff(&cfg);
+            if !changed.is_empty() {
+                return Err(format!("restart required: listener settings changed ({})", changed.join(", ")));
+            }
+            RuntimeState::from_config(cfg)
+        });
+        match next {
             Ok(next) => {
                 self.swap_runtime(next);
                 self.metrics.inc_reload("ok");
