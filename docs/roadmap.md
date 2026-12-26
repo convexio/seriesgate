@@ -12,7 +12,7 @@ Seriesgate is organized as a focused Rust workspace with clear separation betwee
 | `seriesgate-backfeed` | Snappy/zstd `prompb.WriteRequest` decoder/encoder (`prost` + `snap`), write authz & metric allowlist, label hygiene, tenant batch partitioning, HA Grafana `replica_stamp` & `coalesce` dedup, bit-exact `StaleNaN` preservation, optional synthetic `ALERTS_FOR_STATE` derivation, Thanos Receive forwarder. |
 | `seriesgate-remote` | Open HTTP pull config client (`If-None-Match` / SHA-256), atomic validation & rollback-safe `ArcSwap` hot reload, local disk cache for offline continuity, verified rollback by conditional pull, periodic JSON heartbeat reporter. |
 | `seriesgate-storeapi` | Zero-`protoc` HTTP/2 gRPC Thanos StoreAPI LBAC filter (`--mode store-filter` or co-hosted `[store_filter]`) enforcing arbitrary multi-dimensional DNF policies on `Series`, `LabelNames`, and `LabelValues` streams with end-to-end TLS/mTLS & live cert hot-reload. |
-| `seriesgate` | Main binary (`serve`, `check-config`, `explain`, `completions`), default-deny `axum`/`hyper` HTTP/HTTPS proxy, split request execution and matrix stitching (`[split]`), W3C `traceparent` propagation, self-metrics (`/metrics`), `/healthz` & `/readyz`, SIGHUP hot-reload. |
+| `seriesgate` | Main binary (`serve`, `check-config`, `explain`, `completions`), default-deny `axum`/`hyper` HTTP/HTTPS proxy, split request execution and matrix stitching (`[split]`), W3C `traceparent` propagation, self-metrics (`/metrics`), non-consuming usage snapshots (`/admin/v1/usage`), `/healthz` & `/readyz`, SIGHUP hot-reload. |
 
 ---
 
@@ -50,7 +50,7 @@ Seriesgate is organized as a focused Rust workspace with clear separation betwee
 - [x] Comprehensive public operator guides ([getting-started.md](getting-started.md), [rbac-cookbook.md](rbac-cookbook.md), [backfeed-guide.md](backfeed-guide.md), [deployment-topologies.md](deployment-topologies.md)).
 
 ### `v0.5.1`–`v0.6.0` — Adaptive Aggregation, CLI Ergonomics & Docs Site *(Shipped)*
-- [x] PromQL demand metering (`[usage]`), adaptive Remote Write aggregation (`[aggregator]` at `POST /api/v1/aggregate/write`), and unified query planning across HTTP proxy and `seriesgate explain`.
+- [x] PromQL demand metering (`[usage]`), adaptive Remote Write aggregation (`[aggregator]` at `POST /api/v1/aggregate/write`), non-consuming `GET /admin/v1/usage` demand/supply snapshots, and unified query planning across HTTP proxy and `seriesgate explain`.
 - [x] Cross-platform Linux/macOS CLI binaries with SHA-256 checksums, Homebrew tap updates, shell completions (`seriesgate completions`), and global `-o json` output.
 - [x] Public Docusaurus 3 documentation site (`https://docs.seriesgate.dev/`) with accessible routing diagrams, CLI/Helm references, Grafana dashboard import guides, and SemVer OCI release automation.
 
