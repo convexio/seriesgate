@@ -183,7 +183,7 @@ Seriesgate bridges this directly on the same datasource URL:
 Seriesgate has zero hard dependency on any external control plane:
 
 - **Standalone mode** uses a local TOML file. Validate it offline with `seriesgate check-config --config <path>`. On Unix, send `SIGHUP` to reload the file atomically. If validation fails, Seriesgate keeps the last valid configuration.
-  - Seriesgate exposes Prometheus metrics at `/metrics` and writes structured JSON audit logs.
+  - Seriesgate exposes Prometheus metrics at `/metrics`, non-consuming adaptive demand/supply usage snapshots at `/admin/v1/usage` (leaving pending counters intact for periodic control-plane flushes), and writes structured JSON audit logs.
   - It propagates W3C Trace Context (`traceparent` and optional `tracestate`) to upstream services and includes the trace ID in audit logs.
 - **Remote-managed mode (open pull + heartbeat protocol):**
   - `GET <control_plane>/config` (`If-None-Match` / artifact SHA-256) polled every `15s–30s` with bearer token and/or mTLS authentication.

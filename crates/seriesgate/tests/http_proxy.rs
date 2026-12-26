@@ -15,8 +15,11 @@ use seriesgate::explain::{ExplainRequest, explain_query};
 use seriesgate::metrics::metrics_router;
 use seriesgate::params::now_unix_ms;
 use seriesgate::state::{AppState, RuntimeState};
+use seriesgate_backfeed::codec::encode_snappy_write_request;
+use seriesgate_backfeed::proto::{Label, Sample, TimeSeries, WriteRequest};
 use seriesgate_core::{CallerClass, Config, EndpointKind};
 use seriesgate_identity::StaticGroupResolver;
+use seriesgate_remote::UsagePayload;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 
@@ -669,4 +672,147 @@ allow = [{{ env = "prod", app = "billing" }}]
     let prom = metrics_app.oneshot(Request::builder().uri("/metrics").body(Body::empty()).unwrap()).await.unwrap();
     let prom_text = String::from_utf8(to_bytes(prom.into_body(), 1024 * 1024).await.unwrap().to_vec()).unwrap();
     assert!(prom_text.contains(r#"seriesgate_split_queries_total{result="ok"} 1"#), "{prom_text}");
+}
+
+#[tokio::test]
+async fn admin_usage_endpoint_is_non_consuming_for_supply_deltas() {
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let ops_url = spawn_mock_pool("operational", Arc::clone(&captured)).await;
+    let receive_url = spawn_mock_pool("receive", Arc::clone(&captured)).await;
+
+    let toml = format!(
+        r#"
+[auth]
+mode = "trusted_header"
+
+[auth.trusted_header]
+user_header = "X-Grafana-User"
+bearer_tokens = ["proxy-read-secret"]
+
+[pools.operational]
+url = "{ops_url}"
+
+[[routes]]
+name = "default"
+when = {{}}
+pool = "operational"
+
+[[policies]]
+name = "billing"
+groups = ["billing-ops"]
+allow = [{{ env = "prod" }}]
+
+[aggregator]
+enabled = true
+default_receive_url = "{receive_url}/api/v1/receive"
+default_tenant = "prod"
+quarantine_tenant = "quarantine"
+bearer_tokens = ["agg-write-secret"]
+
+[[aggregator.rules]]
+name = "agg-http"
+metric = "http_requests_total"
+action = "aggregate"
+metric_type = "counter"
+keep_labels = ["service"]
+aggregations = ["sum"]
+
+[[aggregator.rules]]
+name = "drop-noisy"
+metric = "noisy_metric"
+action = "drop"
+
+[[aggregator.rules]]
+name = "quarantine-debug"
+metric = "debug_.*"
+action = "quarantine"
+"#
+    );
+
+    let cfg = Config::from_toml_str(&toml).unwrap();
+    let resolver = StaticGroupResolver::new(BTreeMap::from([("alice".to_owned(), vec!["billing-ops".to_owned()])]));
+    let runtime = RuntimeState::from_config_with_resolver(cfg, Arc::new(resolver)).unwrap();
+    let state = Arc::new(AppState::new(runtime, None));
+    let app = proxy_router(Arc::clone(&state));
+    let metrics_app = metrics_router(Arc::clone(&state));
+
+    let now_ms = now_unix_ms();
+    let mk_ts = |name: &str, labels: &[(&str, &str)], value: f64| {
+        let mut lbls = vec![Label { name: "__name__".into(), value: name.into() }];
+        for (k, v) in labels {
+            lbls.push(Label { name: (*k).into(), value: (*v).into() });
+        }
+        lbls.sort_by(|a, b| a.name.cmp(&b.name));
+        TimeSeries { labels: lbls, samples: vec![Sample { value, timestamp: now_ms }], ..Default::default() }
+    };
+
+    let write_req = WriteRequest {
+        timeseries: vec![
+            mk_ts("http_requests_total", &[("service", "api"), ("pod", "p0")], 10.0),
+            mk_ts("http_requests_total", &[("service", "api"), ("pod", "p1")], 20.0),
+            mk_ts("noisy_metric", &[("service", "api")], 1.0),
+            mk_ts("debug_noise", &[("service", "api")], 5.0),
+        ],
+        ..Default::default()
+    };
+    let snappy_body = encode_snappy_write_request(&write_req).unwrap();
+
+    let ingest_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/aggregate/write")
+                .header(header::AUTHORIZATION, "Bearer agg-write-secret")
+                .header(header::CONTENT_ENCODING, "snappy")
+                .body(Body::from(snappy_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ingest_resp.status(), StatusCode::NO_CONTENT);
+
+    let fetch_usage = || {
+        let router = metrics_app.clone();
+        async move {
+            let resp = router.oneshot(Request::builder().uri("/admin/v1/usage").body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            serde_json::from_slice::<UsagePayload>(&bytes).expect("valid UsagePayload JSON")
+        }
+    };
+
+    let usage1 = fetch_usage().await;
+    let usage2 = fetch_usage().await;
+
+    assert_eq!(usage1.supply, usage2.supply);
+    assert_eq!(usage1.supply.len(), 3);
+
+    let http = usage1.supply.iter().find(|d| d.metric == "http_requests_total").unwrap();
+    assert_eq!(http.active_series_in, 2);
+    assert_eq!(http.samples_in, 2);
+    assert_eq!(http.samples_aggregated, 2);
+
+    let dropped = usage1.supply.iter().find(|d| d.metric == "noisy_metric").unwrap();
+    assert_eq!(dropped.samples_in, 1);
+    assert_eq!(dropped.samples_dropped, 1);
+
+    let quarantined = usage1.supply.iter().find(|d| d.metric == "debug_noise").unwrap();
+    assert_eq!(quarantined.samples_in, 1);
+    assert_eq!(quarantined.samples_quarantined, 1);
+
+    // Subsequent periodic flush drain still receives the full pending supply deltas.
+    let flushed_supply = state.aggregator().expect("aggregator enabled").drain_supply_deltas("default");
+    assert_eq!(flushed_supply, usage1.supply);
+
+    // After the flush drains the counters, a subsequent admin usage peek sees zero pending samples.
+    let usage_after_drain = fetch_usage().await;
+    assert_eq!(usage_after_drain.supply.len(), 3);
+    for d in &usage_after_drain.supply {
+        assert_eq!(d.samples_in, 0);
+        assert_eq!(d.samples_out, 0);
+        assert_eq!(d.samples_dropped, 0);
+        assert_eq!(d.samples_quarantined, 0);
+        assert_eq!(d.samples_aggregated, 0);
+        assert_eq!(d.samples_boosted, 0);
+    }
 }

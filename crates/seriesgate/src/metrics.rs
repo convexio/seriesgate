@@ -315,7 +315,7 @@ pub fn metrics_router(state: Arc<AppState>) -> Router {
 }
 
 async fn handle_admin_usage(State(state): State<Arc<AppState>>) -> Response {
-    let supply = state.aggregator().map(|eng| eng.drain_supply_deltas("default")).unwrap_or_default();
+    let supply = state.aggregator().map(|eng| eng.peek_supply_deltas("default")).unwrap_or_default();
     let snapshot = state.usage.peek_payload(state.instance_id(), env!("CARGO_PKG_VERSION"), supply);
     match serde_json::to_string(&snapshot) {
         Ok(body) => (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], body).into_response(),

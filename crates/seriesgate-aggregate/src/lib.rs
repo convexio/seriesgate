@@ -282,6 +282,43 @@ struct MetricSupplyTracker {
     label_values: FastMap<String, U64Set>,
 }
 
+impl MetricSupplyTracker {
+    fn project_delta(&self, metric: &str, scope: &str, cutoff_ms: i64) -> Option<MetricSupplyDelta> {
+        let active_series_in = self.source_series.values().filter(|&&ts| ts >= cutoff_ms).count() as u64;
+        let active_series_out = self.output_series.values().filter(|&&ts| ts >= cutoff_ms).count() as u64;
+        self.project_delta_with_counts(metric, scope, active_series_in, active_series_out)
+    }
+
+    fn project_delta_with_counts(&self, metric: &str, scope: &str, active_series_in: u64, active_series_out: u64) -> Option<MetricSupplyDelta> {
+        if active_series_in == 0 && self.samples_in == 0 {
+            return None;
+        }
+        let label_cardinality: BTreeMap<String, u64> = self.label_values.iter().map(|(k, set)| (k.clone(), set.len() as u64)).collect();
+        Some(MetricSupplyDelta {
+            metric: metric.to_owned(),
+            scope: scope.to_owned(),
+            active_series_in,
+            active_series_out,
+            samples_in: self.samples_in,
+            samples_out: self.samples_out,
+            samples_dropped: self.samples_dropped,
+            samples_quarantined: self.samples_quarantined,
+            samples_aggregated: self.samples_aggregated,
+            samples_boosted: self.samples_boosted,
+            label_cardinality,
+        })
+    }
+
+    fn reset_window_counters(&mut self) {
+        self.samples_in = 0;
+        self.samples_out = 0;
+        self.samples_dropped = 0;
+        self.samples_quarantined = 0;
+        self.samples_aggregated = 0;
+        self.samples_boosted = 0;
+    }
+}
+
 #[derive(Debug, Default)]
 struct EngineShard {
     counters: U64Map<CounterGroupState>,
@@ -1179,6 +1216,33 @@ impl AggregateEngine {
         Ok(outcome)
     }
 
+    fn staleness_cutoff_ms(&self, now_ms: i64) -> i64 {
+        let staleness_ms = self.compiled.read().expect("aggregator config lock poisoned").cfg.staleness_window.as_millis() as i64;
+        now_ms.saturating_sub(staleness_ms)
+    }
+
+    /// Snapshot pending per-window sample counters and active series estimates without resetting or pruning state.
+    pub fn peek_supply_deltas(&self, scope: &str) -> Vec<MetricSupplyDelta> {
+        self.peek_supply_deltas_at(scope, now_unix_ms())
+    }
+
+    /// Deterministic variant of [`Self::peek_supply_deltas`] accepting an explicit wall clock (ms).
+    pub fn peek_supply_deltas_at(&self, scope: &str, now_ms: i64) -> Vec<MetricSupplyDelta> {
+        let cutoff_ms = self.staleness_cutoff_ms(now_ms);
+        let mut out = Vec::new();
+
+        for shard_lock in &self.shards {
+            let shard = shard_lock.lock().expect("aggregator shard lock poisoned");
+            for (metric, sup) in &shard.supply {
+                if let Some(delta) = sup.project_delta(metric, scope, cutoff_ms) {
+                    out.push(delta);
+                }
+            }
+        }
+        out.sort_by(|a, b| a.metric.cmp(&b.metric));
+        out
+    }
+
     /// Snapshot and reset per-window sample counters while retaining active series & cardinality estimates.
     pub fn drain_supply_deltas(&self, scope: &str) -> Vec<MetricSupplyDelta> {
         self.drain_supply_deltas_at(scope, now_unix_ms())
@@ -1186,9 +1250,7 @@ impl AggregateEngine {
 
     /// Deterministic variant of [`Self::drain_supply_deltas`] accepting an explicit wall clock (ms).
     pub fn drain_supply_deltas_at(&self, scope: &str, now_ms: i64) -> Vec<MetricSupplyDelta> {
-        let compiled = Arc::clone(&self.compiled.read().expect("aggregator config lock poisoned"));
-        let cutoff_ms = now_ms.saturating_sub(compiled.cfg.staleness_window.as_millis() as i64);
-
+        let cutoff_ms = self.staleness_cutoff_ms(now_ms);
         let mut out = Vec::new();
 
         for shard_lock in &self.shards {
@@ -1199,25 +1261,15 @@ impl AggregateEngine {
                 sup.source_series.retain(|_, ts| *ts >= cutoff_ms);
                 sup.output_series.retain(|_, ts| *ts >= cutoff_ms);
 
-                if sup.source_series.is_empty() && sup.samples_in == 0 {
-                    empty_metrics.push(metric.clone());
-                    continue;
+                match sup.project_delta_with_counts(metric, scope, sup.source_series.len() as u64, sup.output_series.len() as u64) {
+                    Some(delta) => {
+                        sup.reset_window_counters();
+                        out.push(delta);
+                    }
+                    None => {
+                        empty_metrics.push(metric.clone());
+                    }
                 }
-
-                let label_cardinality: BTreeMap<String, u64> = sup.label_values.iter().map(|(k, set)| (k.clone(), set.len() as u64)).collect();
-                out.push(MetricSupplyDelta {
-                    metric: metric.clone(),
-                    scope: scope.to_owned(),
-                    active_series_in: sup.source_series.len() as u64,
-                    active_series_out: sup.output_series.len() as u64,
-                    samples_in: std::mem::take(&mut sup.samples_in),
-                    samples_out: std::mem::take(&mut sup.samples_out),
-                    samples_dropped: std::mem::take(&mut sup.samples_dropped),
-                    samples_quarantined: std::mem::take(&mut sup.samples_quarantined),
-                    samples_aggregated: std::mem::take(&mut sup.samples_aggregated),
-                    samples_boosted: std::mem::take(&mut sup.samples_boosted),
-                    label_cardinality,
-                });
             }
             for m in empty_metrics {
                 if shard.supply.remove(&m).is_some() {
@@ -1699,5 +1751,96 @@ mod tests {
         assert_eq!(decoded_flush.timeseries[0].samples[0].value, 15.0);
         let f_labels: Vec<(&str, &str)> = decoded_flush.timeseries[0].labels.iter().map(|l| (l.name.as_str(), l.value.as_str())).collect();
         assert_eq!(f_labels, vec![("__name__", "http_requests_total"), ("service", "api"), ("sp_agg_replica", "agg-wire")]);
+    }
+
+    #[test]
+    fn peek_supply_deltas_is_non_consuming_and_matches_drain_without_pruning() {
+        let mut cfg = base_cfg();
+        cfg.rules.push(AggregateRule {
+            name: "drop-noisy".into(),
+            metric: "drop_me".into(),
+            action: AggregateAction::Drop,
+            metric_type: None,
+            keep_labels: vec![],
+            aggregations: vec![],
+            match_labels: BTreeMap::new(),
+        });
+        cfg.boosted_metrics = vec!["boosted_metric".into()];
+
+        let engine = AggregateEngine::new(cfg, "agg-peek").unwrap();
+        let t0 = 1_700_000_000_000i64;
+        let now_ms = t0 + 1_000;
+
+        let req = WriteRequest {
+            timeseries: vec![
+                mk_series("http_requests_total", &[("service", "api"), ("pod", "p0")], 10.0, t0),
+                mk_series("http_requests_total", &[("service", "api"), ("pod", "p1")], 20.0, t0),
+                mk_series("debug_noise", &[("service", "api")], 1.0, t0),
+                mk_series("drop_me", &[("service", "api")], 2.0, t0),
+                mk_series("boosted_metric", &[("service", "api")], 3.0, t0),
+            ],
+            ..Default::default()
+        };
+        engine.process_write_request(req, t0);
+        // Emit one aggregated series so `samples_out` and `active_series_out` are populated too.
+        engine.build_flush_batch(now_ms);
+
+        let peek1 = engine.peek_supply_deltas_at("prod", now_ms);
+        let peek2 = engine.peek_supply_deltas_at("prod", now_ms);
+        let drain1 = engine.drain_supply_deltas_at("prod", now_ms);
+
+        assert_eq!(peek1, peek2);
+        assert_eq!(peek1, drain1);
+        assert_eq!(drain1.len(), 4);
+
+        let http = drain1.iter().find(|d| d.metric == "http_requests_total").unwrap();
+        assert_eq!(http.active_series_in, 2);
+        assert_eq!(http.active_series_out, 1);
+        assert_eq!(http.samples_in, 2);
+        assert_eq!(http.samples_out, 1);
+        assert_eq!(http.samples_aggregated, 2);
+
+        let dropped = drain1.iter().find(|d| d.metric == "drop_me").unwrap();
+        assert_eq!(dropped.samples_in, 1);
+        assert_eq!(dropped.samples_dropped, 1);
+
+        let quarantined = drain1.iter().find(|d| d.metric == "debug_noise").unwrap();
+        assert_eq!(quarantined.samples_in, 1);
+        assert_eq!(quarantined.samples_quarantined, 1);
+
+        let boosted = drain1.iter().find(|d| d.metric == "boosted_metric").unwrap();
+        assert_eq!(boosted.samples_in, 1);
+        assert_eq!(boosted.samples_boosted, 1);
+        assert_eq!(boosted.samples_out, 1);
+
+        // Second drain at the same clock reports zero new samples across all six per-window counters.
+        let drain2 = engine.drain_supply_deltas_at("prod", now_ms);
+        assert_eq!(drain2.len(), 4);
+        for d in &drain2 {
+            assert_eq!(d.samples_in, 0);
+            assert_eq!(d.samples_out, 0);
+            assert_eq!(d.samples_dropped, 0);
+            assert_eq!(d.samples_quarantined, 0);
+            assert_eq!(d.samples_aggregated, 0);
+            assert_eq!(d.samples_boosted, 0);
+        }
+
+        // Past the 300s staleness window, peek omits stale empty metrics without pruning internal state.
+        let stale_ms = t0 + 305_000;
+        let tracked_before_stale_peek = engine.total_tracked_metrics.load(Ordering::Relaxed);
+        assert_eq!(tracked_before_stale_peek, 4);
+
+        let stale_peek = engine.peek_supply_deltas_at("prod", stale_ms);
+        assert!(stale_peek.is_empty());
+        assert_eq!(engine.total_tracked_metrics.load(Ordering::Relaxed), tracked_before_stale_peek);
+        // Unpruned series are still visible when inspected within the active window.
+        let still_present = engine.peek_supply_deltas_at("prod", now_ms);
+        assert_eq!(still_present.len(), 4);
+
+        // Drain at the stale timestamp prunes stale series and removes empty metric trackers.
+        let stale_drain = engine.drain_supply_deltas_at("prod", stale_ms);
+        assert!(stale_drain.is_empty());
+        assert_eq!(engine.total_tracked_metrics.load(Ordering::Relaxed), 0);
+        assert!(engine.peek_supply_deltas_at("prod", now_ms).is_empty());
     }
 }
