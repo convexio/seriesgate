@@ -1,59 +1,41 @@
 #!/usr/bin/env bash
-# Public repository & mirror hygiene check for Seriesgate.
-# Checks Apache-2.0 licensing, private hostnames and customer references.
+# Thin wrapper around ops/ci-kit/scripts/check-public-hygiene.sh for Seriesgate,
+# preserving the narrow @ops/docs-kit allowlist and a minimal standalone fallback
+# for GitHub Actions and external contributors without ops/ci-kit.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$repo_root"
 
-if [ ! -f LICENSE ] || ! grep -q "Apache License" LICENSE; then
-  echo "error: Apache-2.0 LICENSE file missing or modified" >&2
-  exit 1
+grep -q 'license = "Apache-2.0"' Cargo.toml || { echo 'error: Cargo.toml must declare license = "Apache-2.0"' >&2; exit 1; }
+if grep -nEv '^[[:space:]]*(#.*)?$|^ignore-scripts=true$|^@ops:registry=https://pkg\.[a-z0-9.-]+/ops/npm/$' site/.npmrc; then echo "error: unexpected entry in site/.npmrc" >&2; exit 1; fi
+ops_reg="$(sed -n 's/^@ops:registry=//p' site/.npmrc | head -n 1)"
+
+tmp_dir="$(mktemp -d)"; mkdir -p "$tmp_dir/lock"; trap 'rm -rf "$tmp_dir"' EXIT
+tarball_re="^[[:space:]]*\"resolved\": \"${ops_reg//./\\.}%40ops%2Fdocs-kit/-/[0-9]+(\\.[0-9]+){2}/docs-kit-[0-9]+(\\.[0-9]+){2}\\.tgz\",$"
+if [ -n "$ops_reg" ]; then grep -Ev "$tarball_re" site/package-lock.json > "$tmp_dir/lock/package-lock.json"; else cp site/package-lock.json "$tmp_dir/lock/package-lock.json"; fi
+
+common_dir="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)"
+ci_kit_script=""
+for dir in "${CI_KIT_DIR:-}" "$repo_root/../../ops/ci-kit" "${common_dir:+${common_dir%/.git}/../../ops/ci-kit}" /tmp/obsigio-ci-kit; do
+  [ -n "$dir" ] && [ -f "$dir/scripts/check-public-hygiene.sh" ] && { ci_kit_script="$dir/scripts/check-public-hygiene.sh"; break; }
+done
+if [ -z "$ci_kit_script" ] && [ -n "${CI_KIT_RAW_URL:-}" ]; then
+  ci_kit_script="$tmp_dir/check-public-hygiene.sh"
+  curl_args=(-fsSL); [ -n "${REPO_TOKEN:-}" ] && curl_args+=(-H "Authorization: token ${REPO_TOKEN}")
+  curl "${curl_args[@]}" "${CI_KIT_RAW_URL%/}/scripts/check-public-hygiene.sh" -o "$ci_kit_script"
 fi
 
-# Follow Cadastrum's explicit list. This keeps scripts/ (including these
-# patterns) and build tooling such as Dockerfile outside the content scan.
-public_paths=(
-  crates/ docs/ charts/ examples/ tests/ .github/ README.md CHANGELOG.md SECURITY.md CONTRIBUTING.md
-  site/guides/ site/src/ site/static/ site/image/ site/docusaurus.config.ts
-  site/sidebars.ts site/sidebars.reference.ts branding/ dashboards/
-  site/.npmrc site/package-lock.json
-)
-
-# Accept an empty result (status 1) but propagate read and regex errors.
-grep_matches() {
-  grep "$@" || [[ $? == 1 ]]
-}
-
-# Seriesgate is the first public mirror to adopt @ops/docs-kit. Its setup
-# standard requires this anonymous public distribution endpoint. The repo
-# contains no registry credentials. Allow only the registry and kit tarball
-# lines until ops/ci-kit publishes a public alternative (Seriesgate #45,
-# upstream request key seriesgate-docs-kit-public-registry).
-registry='https://pkg\.hf40\.de/ops/npm/'
-version='[0-9]+(\.[0-9]+){2}'
-tarball="${registry}%40ops%2Fdocs-kit/-/$version/docs-kit-$version\.tgz"
-
-# Skip binary assets and match exceptions against the entire file:line:text.
-violations=$(
-  grep_matches -rInHiE \
-    -e '\.hf40\.de|edirectory\.local|ci-cache\.forgejo-ci' \
-    -e 'customer[-_](id|name|ref(erence)?)\b' \
-    "${public_paths[@]}" |
-    grep_matches -Ev \
-      -e "^site/\.npmrc:[0-9]+:@ops:registry=${registry}$" \
-      -e "^site/package-lock\.json:[0-9]+:[[:space:]]*\"resolved\": \"${tarball}\",$"
-)
-if [[ -n "$violations" ]]; then
-  printf '%s\n' "$violations" >&2
-  echo "error: private hostname or customer reference detected in public-mirror paths" >&2
-  exit 1
+extra='customer[-_](id|name|ref(erence)?)\b'
+if [ -n "$ci_kit_script" ]; then
+  bash "$ci_kit_script" --root "$repo_root" --license "Apache License" --extra-pattern "$extra" \
+    --exclude '^\.forgejo/' --exclude '^hk\.pkl$' --exclude '^site/\.npmrc$' --exclude '^site/package-lock\.json$' "$@"
+  bash "$ci_kit_script" --root "$tmp_dir/lock" --extra-pattern "$extra"
+else
+  if ! [ -f LICENSE ] || ! grep -q "Apache License" LICENSE; then echo "error: Apache-2.0 LICENSE missing" >&2; exit 1; fi
+  bad='(\.svc\.cluster\.local|https?://(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.)[0-9]|'"$extra"')'
+  hits="$(git ls-files -z | grep -zvE '^(\.forgejo/|hk\.pkl$|site/\.npmrc$|site/package-lock\.json$)' | xargs -0 grep -nIE "$bad" | grep -v 'public-hygiene: allow' || true)"
+  lock_hits="$(grep -nIE "$bad" "$tmp_dir/lock/package-lock.json" || true)$(grep -nE '"resolved":' "$tmp_dir/lock/package-lock.json" | grep -v 'https://registry\.npmjs\.org/' || true)"
+  [ -z "$hits$lock_hits" ] || { printf '%s\n' "$hits" "$lock_hits" >&2; echo "error: public hygiene violation detected" >&2; exit 1; }
+  echo "ok: Seriesgate standalone public repository hygiene checks passed"
 fi
-
-# Ensure Cargo.toml license metadata stays Apache-2.0.
-if ! grep -q 'license = "Apache-2.0"' Cargo.toml; then
-  echo "error: workspace Cargo.toml must declare license = \"Apache-2.0\"" >&2
-  exit 1
-fi
-
-echo "ok: Seriesgate public repository hygiene checks passed"

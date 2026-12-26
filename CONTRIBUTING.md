@@ -16,10 +16,10 @@ cargo nextest run --workspace --locked
 ### Helm Chart & E2E Stack
 
 ```sh
-# Offline Helm lint, unit tests, and Kubernetes schema validation
+# Offline Helm lint, unit tests, and Kubernetes schema validation (or `mise run chart`)
 scripts/chart-check --strict
 
-# Public mirror hygiene verification
+# Public mirror hygiene verification (also run by `mise run check`)
 scripts/check-public-hygiene.sh
 
 # Full local Grafana + Thanos + OpenLDAP + Seriesgate stack
