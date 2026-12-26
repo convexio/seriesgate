@@ -49,9 +49,14 @@ Seriesgate is organized as a focused Rust workspace with clear separation betwee
 - [x] Comprehensive public operator guides ([getting-started.md](getting-started.md), [rbac-cookbook.md](rbac-cookbook.md), [backfeed-guide.md](backfeed-guide.md), [deployment-topologies.md](deployment-topologies.md)).
 
 ### `v0.5.1`–`v0.6.0` — Adaptive Aggregation, CLI Ergonomics & Docs Site *(Shipped)*
-- [x] PromQL demand metering (`[usage]`), adaptive Remote Write aggregation (`[aggregator]` at `POST /api/v1/aggregate/write`), non-consuming `GET /admin/v1/usage` demand/supply snapshots, and unified query planning across HTTP proxy and `seriesgate explain`.
+- [x] PromQL demand metering (`[usage]`), adaptive Remote Write aggregation (`[aggregator]` at `POST /api/v1/aggregate/write`), and unified query planning across HTTP proxy and `seriesgate explain`.
 - [x] Cross-platform Linux/macOS CLI binaries with SHA-256 checksums, Homebrew tap updates, shell completions (`seriesgate completions`), and global `-o json` output.
 - [x] Public Docusaurus 3 documentation site (`https://docs.seriesgate.dev/`) with accessible routing diagrams, CLI/Helm references, Grafana dashboard import guides, and SemVer OCI release automation.
+
+### `v0.7.0` — Operational Hardening & Remote-Config Lifecycle Boundary *(Shipped)*
+- [x] Atomic apply-before-commit remote-config startup cursor, explicit hot-reloadable vs. restart-required listener boundary (`restart_required` / `pending_restart_fields` heartbeats), and live StoreAPI LBAC policy hot-reload.
+- [x] Coordinated multi-listener shutdown with bounded graceful connection draining on HTTPS and StoreAPI HTTP/2 listeners, plus mode-aware `/readyz` for dedicated StoreAPI replicas.
+- [x] Non-consuming `GET /admin/v1/usage` demand/supply snapshots, Unicode-preserving RFC 4515 LDAP filter escaping, and standardized CLI exit codes (`0/1/2/3/7/130`) with `NO_COLOR`/non-TTY hygiene.
 
 ---
 

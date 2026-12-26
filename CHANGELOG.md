@@ -2,6 +2,23 @@
 
 All notable changes to Seriesgate are documented in this file.
 
+## `v0.7.0` — 2026-12-26
+
+### Added
+- **Explicit hot-reload vs. restart-required remote-config boundary:** Seriesgate classifies listener and transport bindings (`listen`, `metrics_listen`, inbound `[tls]` configuration, and `[store_filter]` listener/TLS settings) separately from hot-reloadable routing, pool, auth, and policy settings. Remote revisions or `SIGHUP` reloads that alter bound listener settings fail closed without overwriting the active configuration or disk cache, and heartbeats report `restart_required` and `pending_restart_fields` alongside `status = "reload_failed"`. Live TLS certificate, key, and client-CA file content rotation remains zero-downtime, and StoreAPI LBAC policies now hot-reload in place on both remote pulls and `SIGHUP`.
+- **Graceful connection draining on HTTPS and StoreAPI listeners:** Inbound HTTPS (`[tls]`) and StoreAPI HTTP/2 gRPC listeners now share a single shutdown signal with the plain HTTP and metrics servers, stop accepting new connections immediately, issue graceful shutdown (`GOAWAY` / HTTP keep-alive close), and wait for in-flight requests and streams to complete within a bounded drain deadline.
+- **Standardized CLI exit codes and `NO_COLOR` hygiene:** `seriesgate` now maps CLI usage errors to exit code `2`, configuration/validation/PromQL/secret errors to `3`, timeouts to `7`, and `SIGINT` to `130` (keeping `SIGTERM` at `0`), honors `NO_COLOR` and non-TTY detection for ANSI output, and writes `serve` logs strictly to `stderr`.
+
+### Fixed
+- **Remote-config cached startup recovery:** `apply_cached_startup` now commits `applied_hash` and the conditional `If-None-Match` ETag only after runtime initialization and atomic swap succeed. If a cached dependency (such as a pool CA file mount) is temporarily missing at startup, Seriesgate preserves the disk cache for offline continuity, reports `reload_failed`, and retries activation on the next poll once the dependency appears.
+- **StoreAPI-only `/readyz` readiness:** Dedicated `--mode store-filter` deployments now evaluate readiness against the active StoreAPI listener instead of requiring HTTP query pools, preventing Kubernetes readiness probes from holding zero-pool StoreAPI replicas out of service.
+- **Non-consuming `/admin/v1/usage` snapshots:** Reading `GET /admin/v1/usage` now peeks at pending adaptive aggregator supply deltas instead of draining and pruning them, leaving counters intact for the periodic control-plane flush.
+- **Unicode preservation in LDAP search filters:** `escape_ldap_filter` now preserves valid UTF-8 characters (such as accented or non-Latin principals and DNs) while still escaping all five RFC 4515 reserved characters (`\`, `*`, `(`, `)`, `\0`).
+
+### Upgrade notes
+- Heartbeat payloads include two additive backwards-compatible JSON fields: `restart_required` (boolean, defaults to `false`) and `pending_restart_fields` (omitted when empty).
+- Scripts checking `seriesgate check-config`, `seriesgate explain`, or `seriesgate serve` exit codes now receive `3` for configuration or validation failures instead of generic `1`.
+
 ## `v0.6.0` — 2026-12-23
 
 ### Added
