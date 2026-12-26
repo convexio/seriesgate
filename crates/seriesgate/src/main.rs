@@ -1,17 +1,19 @@
-use std::io::Write;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{ColorChoice, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use seriesgate::api::proxy_router;
 use seriesgate::explain::{ExplainRequest, explain_query, format_explain_text};
 use seriesgate::metrics::metrics_router;
-use seriesgate::state::{AppState, RuntimeState, ServingMode, load_config_file};
+use seriesgate::state::{AppState, RuntimeState, ServingMode};
 use seriesgate::tls_server::serve_tls_with_reload;
-use seriesgate_core::{CallerClass, EndpointKind, RemoteConfig, ServerTlsConfig, StoreFilterConfig};
+use seriesgate_core::{CallerClass, Config, ConfigError, EndpointKind, RemoteConfig, ServerTlsConfig, StoreFilterConfig};
 use seriesgate_identity::tls::{TlsReloadCallback, ensure_default_crypto_provider};
 use seriesgate_remote::{PollOutcome, RemoteClient};
 use seriesgate_storeapi::serve_store_filter_with_reload;
@@ -163,6 +165,149 @@ enum Command {
     },
 }
 
+/// Standard Convexio CLI exit codes (`convexio-cli` contract).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum CliExit {
+    /// Success (`0`).
+    Success = 0,
+    /// Runtime, I/O, transport, or unexpected internal error (`1`).
+    Runtime = 1,
+    /// CLI usage, flag parsing, or missing-argument error (`2`).
+    Usage = 2,
+    /// Domain, configuration, validation, precondition, or query error (`3`).
+    Validation = 3,
+    /// Operation timed out (`7`).
+    Timeout = 7,
+    /// Interrupted by `SIGINT` (`130`).
+    Interrupted = 130,
+}
+
+impl From<CliExit> for ExitCode {
+    fn from(code: CliExit) -> Self {
+        Self::from(code as u8)
+    }
+}
+
+/// Typed CLI failure categories mapped deterministically to [`CliExit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CliError {
+    /// Runtime, I/O, transport, or unexpected internal error (`1`).
+    Runtime(String),
+    /// CLI usage, argument syntax, or missing-argument error (`2`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Usage(String),
+    /// Domain, configuration, validation, precondition, or query error (`3`).
+    Validation(String),
+    /// Operation timed out (`7`).
+    Timeout(String),
+    /// Interrupted by `SIGINT` (`130`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Interrupted,
+}
+
+impl CliError {
+    fn exit_code(&self) -> CliExit {
+        match self {
+            Self::Runtime(_) => CliExit::Runtime,
+            Self::Usage(_) => CliExit::Usage,
+            Self::Validation(_) => CliExit::Validation,
+            Self::Timeout(_) => CliExit::Timeout,
+            Self::Interrupted => CliExit::Interrupted,
+        }
+    }
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Runtime(msg) | Self::Usage(msg) | Self::Validation(msg) | Self::Timeout(msg) => f.write_str(msg),
+            Self::Interrupted => f.write_str("interrupted"),
+        }
+    }
+}
+
+impl From<ConfigError> for CliError {
+    fn from(err: ConfigError) -> Self {
+        Self::Validation(err.to_string())
+    }
+}
+
+impl From<tokio::time::error::Elapsed> for CliError {
+    fn from(_: tokio::time::error::Elapsed) -> Self {
+        Self::Timeout("operation timed out".to_owned())
+    }
+}
+
+fn classify_io_error(context: impl fmt::Display, err: &std::io::Error) -> CliError {
+    let msg = format!("{context}: {err}");
+    if err.kind() == std::io::ErrorKind::TimedOut { CliError::Timeout(msg) } else { CliError::Runtime(msg) }
+}
+
+/// Return `true` when `NO_COLOR` is present and non-empty per <https://no-color.org/>.
+fn is_no_color(no_color: Option<&OsStr>) -> bool {
+    no_color.is_some_and(|v| !v.is_empty())
+}
+
+/// Return `true` only when the target stream is a terminal and `NO_COLOR` is not set.
+fn should_use_ansi(no_color: Option<&OsStr>, is_terminal: bool) -> bool {
+    is_terminal && !is_no_color(no_color)
+}
+
+fn parse_cli_from<I, T>(
+    args: I,
+    no_color: Option<&OsStr>,
+    stdout_is_tty: bool,
+    stderr_is_tty: bool,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> Result<Cli, CliExit>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let color = if !is_no_color(no_color) && (stdout_is_tty || stderr_is_tty) { ColorChoice::Auto } else { ColorChoice::Never };
+    let matches = Cli::command().color(color).try_get_matches_from(args);
+    match matches.and_then(|m| Cli::from_arg_matches(&m)) {
+        Ok(cli) => Ok(cli),
+        Err(err) => {
+            let use_stderr = err.use_stderr();
+            let allow_ansi = should_use_ansi(no_color, if use_stderr { stderr_is_tty } else { stdout_is_tty });
+            let rendered = err.render();
+            let text = if allow_ansi { rendered.ansi().to_string() } else { rendered.to_string() };
+            if use_stderr {
+                let _ = write!(stderr, "{text}");
+                Err(CliExit::Usage)
+            } else {
+                let _ = write!(stdout, "{text}");
+                Err(CliExit::Success)
+            }
+        }
+    }
+}
+
+fn load_config_for_cli(path: &Path) -> Result<Config, CliError> {
+    let raw = std::fs::read_to_string(path).map_err(|err| classify_io_error(format!("failed to read {}", path.display()), &err))?;
+    Ok(Config::from_toml_str(&raw)?)
+}
+
+fn init_tracing(use_ansi: bool) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).with_ansi(use_ansi).json().init();
+}
+
+fn finish_cli_result(result: Result<(), CliError>) -> CliExit {
+    match result {
+        Ok(()) => CliExit::Success,
+        Err(err) => {
+            if !matches!(err, CliError::Interrupted) {
+                eprintln!("error: {err}");
+            }
+            err.exit_code()
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct CheckSummary {
     status: &'static str,
@@ -176,88 +321,29 @@ struct CheckSummary {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match cli.command {
-        Command::CheckConfig { config, resolve_secrets, format } => run_check_config(&config, resolve_secrets, effective_output_format(cli.output, format)),
+    let no_color = std::env::var_os("NO_COLOR");
+    let stdout_is_tty = std::io::stdout().is_terminal();
+    let stderr_is_tty = std::io::stderr().is_terminal();
+    let cli = match parse_cli_from(std::env::args_os(), no_color.as_deref(), stdout_is_tty, stderr_is_tty, &mut std::io::stdout(), &mut std::io::stderr()) {
+        Ok(cli) => cli,
+        Err(exit) => return exit.into(),
+    };
+    let stderr_ansi = should_use_ansi(no_color.as_deref(), stderr_is_tty);
+    let exit = match cli.command {
+        Command::CheckConfig { config, resolve_secrets, format } => {
+            finish_cli_result(run_check_config(&config, resolve_secrets, effective_output_format(cli.output, format)))
+        }
         Command::Explain { config, caller, groups, folder, endpoint, query, start, end, step, lookback_delta, now, format } => {
             let req = ExplainRequest { caller: caller.into(), groups, folder, endpoint: endpoint.into(), query, start, end, step, lookback_delta, now };
-            run_explain(&config, &req, effective_output_format(cli.output, format))
+            finish_cli_result(run_explain(&config, &req, effective_output_format(cli.output, format)))
         }
-        Command::Serve { config, mode } => run_serve(config, mode),
+        Command::Serve { config, mode } => run_serve(config, mode, stderr_ansi),
         Command::Completions { shell } => {
             write_completions(shell, &mut std::io::stdout());
-            ExitCode::SUCCESS
-        }
-    }
-}
-
-fn run_check_config(path: &Path, resolve_secrets: bool, format: OutputFormat) -> ExitCode {
-    match load_config_file(path) {
-        Ok(mut cfg) => {
-            if resolve_secrets && let Err(err) = cfg.resolve_secrets() {
-                eprintln!("error: {err}");
-                return ExitCode::FAILURE;
-            }
-            let summary = CheckSummary {
-                status: "ok",
-                listen: cfg.listen,
-                metrics_listen: cfg.metrics_listen,
-                pools: cfg.pools.len(),
-                routes: cfg.routes.len(),
-                policies: cfg.policies.len(),
-                ldap_enabled: cfg.ldap.is_some(),
-                backfeed_enabled: cfg.backfeed.enabled,
-            };
-            match format {
-                OutputFormat::Text => println!(
-                    "ok: {} pool(s), {} route(s), {} policy(ies) (listen={}, ldap={}, backfeed={})",
-                    summary.pools, summary.routes, summary.policies, summary.listen, summary.ldap_enabled, summary.backfeed_enabled
-                ),
-                OutputFormat::Json => match serde_json::to_string_pretty(&summary) {
-                    Ok(json) => println!("{json}"),
-                    Err(err) => {
-                        eprintln!("error: failed to serialize summary: {err}");
-                        return ExitCode::FAILURE;
-                    }
-                },
-            }
-            ExitCode::SUCCESS
-        }
-        Err(msg) => {
-            eprintln!("error: {msg}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-fn run_explain(path: &Path, req: &ExplainRequest, format: OutputFormat) -> ExitCode {
-    let cfg = match load_config_file(path) {
-        Ok(c) => c,
-        Err(msg) => {
-            eprintln!("error: {msg}");
-            return ExitCode::FAILURE;
+            CliExit::Success
         }
     };
-
-    match explain_query(&cfg, req) {
-        Ok(report) => {
-            match format {
-                OutputFormat::Text => print!("{}", format_explain_text(&report)),
-                OutputFormat::Json => match serde_json::to_string_pretty(&report) {
-                    Ok(json) => println!("{json}"),
-                    Err(err) => {
-                        eprintln!("error: failed to serialize explain report: {err}");
-                        return ExitCode::FAILURE;
-                    }
-                },
-            }
-            ExitCode::SUCCESS
-        }
-        Err(msg) => {
-            eprintln!("error: {msg}");
-            ExitCode::FAILURE
-        }
-    }
+    exit.into()
 }
 
 const fn serving_mode_for(mode: ServeMode, store_filter_enabled: bool) -> ServingMode {
@@ -268,17 +354,64 @@ const fn serving_mode_for(mode: ServeMode, store_filter_enabled: bool) -> Servin
     }
 }
 
-fn run_serve(config_path: PathBuf, mode: ServeMode) -> ExitCode {
-    ensure_default_crypto_provider();
-    tracing_subscriber::fmt().with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))).json().init();
+fn run_check_config(path: &Path, resolve_secrets: bool, format: OutputFormat) -> Result<(), CliError> {
+    let mut cfg = load_config_for_cli(path)?;
+    if resolve_secrets {
+        cfg.resolve_secrets()?;
+    }
+    let summary = CheckSummary {
+        status: "ok",
+        listen: cfg.listen,
+        metrics_listen: cfg.metrics_listen,
+        pools: cfg.pools.len(),
+        routes: cfg.routes.len(),
+        policies: cfg.policies.len(),
+        ldap_enabled: cfg.ldap.is_some(),
+        backfeed_enabled: cfg.backfeed.enabled,
+    };
+    match format {
+        OutputFormat::Text => println!(
+            "ok: {} pool(s), {} route(s), {} policy(ies) (listen={}, ldap={}, backfeed={})",
+            summary.pools, summary.routes, summary.policies, summary.listen, summary.ldap_enabled, summary.backfeed_enabled
+        ),
+        OutputFormat::Json => {
+            let json = serde_json::to_string_pretty(&summary).map_err(|err| CliError::Runtime(format!("failed to serialize summary: {err}")))?;
+            println!("{json}");
+        }
+    }
+    Ok(())
+}
 
-    let cfg = match load_config_file(&config_path) {
+fn run_explain(path: &Path, req: &ExplainRequest, format: OutputFormat) -> Result<(), CliError> {
+    let cfg = load_config_for_cli(path)?;
+    let report = explain_query(&cfg, req).map_err(CliError::Validation)?;
+    match format {
+        OutputFormat::Text => print!("{}", format_explain_text(&report)),
+        OutputFormat::Json => {
+            let json = serde_json::to_string_pretty(&report).map_err(|err| CliError::Runtime(format!("failed to serialize explain report: {err}")))?;
+            println!("{json}");
+        }
+    }
+    Ok(())
+}
+
+fn run_serve(config_path: PathBuf, mode: ServeMode, stderr_ansi: bool) -> CliExit {
+    ensure_default_crypto_provider();
+    init_tracing(stderr_ansi);
+
+    let mut cfg = match load_config_for_cli(&config_path) {
         Ok(c) => c,
-        Err(msg) => {
-            error!(error = %msg, path = %config_path.display(), "failed to load configuration");
-            return ExitCode::FAILURE;
+        Err(err) => {
+            error!(error = %err, path = %config_path.display(), "failed to load configuration");
+            return err.exit_code();
         }
     };
+
+    if let Err(err) = cfg.resolve_secrets() {
+        error!(error = %err, path = %config_path.display(), "failed to resolve configuration secrets");
+        return CliExit::Validation;
+    }
+
     let listen_addr = cfg.listen.clone();
     let metrics_addr = cfg.metrics_listen.clone();
     let remote_cfg = cfg.remote.clone();
@@ -287,14 +420,14 @@ fn run_serve(config_path: PathBuf, mode: ServeMode) -> ExitCode {
 
     if mode == ServeMode::StoreFilter && store_filter_cfg.is_none() {
         error!("--mode store-filter requires [store_filter] with enabled = true");
-        return ExitCode::FAILURE;
+        return CliExit::Validation;
     }
 
     let runtime = match RuntimeState::from_config(cfg) {
         Ok(r) => r,
         Err(msg) => {
             error!(error = %msg, "failed to initialize seriesgate runtime");
-            return ExitCode::FAILURE;
+            return CliExit::Runtime;
         }
     };
 
@@ -302,16 +435,16 @@ fn run_serve(config_path: PathBuf, mode: ServeMode) -> ExitCode {
         Ok(rt) => rt,
         Err(err) => {
             error!(error = %err, "failed to build tokio runtime");
-            return ExitCode::FAILURE;
+            return CliExit::Runtime;
         }
     };
 
     let state = Arc::new(AppState::new(runtime, Some(config_path)).with_serving_mode(serving_mode_for(mode, store_filter_cfg.is_some())));
     match rt.block_on(serve_async(state, mode, listen_addr, metrics_addr, remote_cfg, tls_cfg, store_filter_cfg)) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(exit) => exit,
         Err(err) => {
             error!(error = %err, "seriesgate server exited with error");
-            ExitCode::FAILURE
+            err.exit_code()
         }
     }
 }
@@ -324,19 +457,21 @@ async fn serve_async(
     remote_cfg: Option<RemoteConfig>,
     tls_cfg: Option<ServerTlsConfig>,
     store_filter_cfg: Option<StoreFilterConfig>,
-) -> Result<(), String> {
+) -> Result<CliExit, CliError> {
     let proxy_listener = if mode == ServeMode::Proxy {
-        Some(TcpListener::bind(&listen_addr).await.map_err(|err| format!("failed to bind {listen_addr}: {err}"))?)
+        Some(TcpListener::bind(&listen_addr).await.map_err(|err| classify_io_error(format!("failed to bind {listen_addr}"), &err))?)
     } else {
         None
     };
-    let metrics_listener = TcpListener::bind(&metrics_addr).await.map_err(|err| format!("failed to bind {metrics_addr}: {err}"))?;
+    let metrics_listener = TcpListener::bind(&metrics_addr).await.map_err(|err| classify_io_error(format!("failed to bind {metrics_addr}"), &err))?;
     let store_listener = if let Some(sf) = &store_filter_cfg {
-        Some(TcpListener::bind(&sf.listen).await.map_err(|err| format!("failed to bind store_filter {}: {err}", sf.listen))?)
+        Some(TcpListener::bind(&sf.listen).await.map_err(|err| classify_io_error(format!("failed to bind store_filter {}", sf.listen), &err))?)
     } else {
         None
     };
     state.set_store_filter_ready(store_listener.is_some());
+
+    let shutdown_handlers = ShutdownHandlers::register();
 
     info!(
         mode = ?mode,
@@ -349,7 +484,7 @@ async fn serve_async(
 
     // Optional Phase 2 open HTTP remote-config pull & heartbeat loops.
     if let Some(rcfg) = remote_cfg {
-        let client = Arc::new(RemoteClient::new(rcfg.clone(), env!("CARGO_PKG_VERSION")).map_err(|err| err.to_string())?);
+        let client = Arc::new(RemoteClient::new(rcfg.clone(), env!("CARGO_PKG_VERSION")).map_err(|err| CliError::Runtime(err.to_string()))?);
         if let Some((sha, cached_cfg)) = client.load_cached_startup().await {
             match RuntimeState::from_config(cached_cfg) {
                 Ok(rt) => {
@@ -493,25 +628,28 @@ async fn serve_async(
     let proxy_tls_rx = tls_reload_tx.subscribe();
     let store_tls_rx = tls_reload_tx.subscribe();
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = watch::channel::<Option<ShutdownSignal>>(None);
     let signal_task = tokio::spawn(async move {
-        shutdown_signal().await;
+        let sig = shutdown_handlers.recv().await;
         shutdown_state.set_store_filter_ready(false);
-        let _ = shutdown_tx.send(true);
+        let _ = shutdown_tx.send(Some(sig));
     });
 
+    let shutdown_rx_final = shutdown_rx.clone();
     let metrics_shutdown = wait_for_shutdown(shutdown_rx.clone());
     let proxy_shutdown = wait_for_shutdown(shutdown_rx.clone());
     let store_shutdown = wait_for_shutdown(shutdown_rx);
 
-    let metrics_srv = async { axum::serve(metrics_listener, metrics_app).with_graceful_shutdown(metrics_shutdown).await.map_err(|err| err.to_string()) };
+    let metrics_srv = async {
+        axum::serve(metrics_listener, metrics_app).with_graceful_shutdown(metrics_shutdown).await.map_err(|err| classify_io_error("metrics server error", &err))
+    };
     let proxy_srv = async {
         match proxy_listener {
             Some(listener) => {
                 if let Some(tls) = &tls_cfg {
-                    serve_tls_with_reload(listener, proxy_app, tls, Some(proxy_tls_rx), Some(proxy_metrics), proxy_shutdown).await
+                    serve_tls_with_reload(listener, proxy_app, tls, Some(proxy_tls_rx), Some(proxy_metrics), proxy_shutdown).await.map_err(CliError::Runtime)
                 } else {
-                    axum::serve(listener, proxy_app).with_graceful_shutdown(proxy_shutdown).await.map_err(|err| err.to_string())
+                    axum::serve(listener, proxy_app).with_graceful_shutdown(proxy_shutdown).await.map_err(|err| classify_io_error("proxy server error", &err))
                 }
             }
             None => Ok(()),
@@ -525,7 +663,7 @@ async fn serve_async(
                 });
                 let result = serve_store_filter_with_reload(listener, store_cfg_swap, sf, Some(store_tls_rx), Some(on_tls_reload), store_shutdown)
                     .await
-                    .map_err(|err| err.to_string());
+                    .map_err(|err| CliError::Runtime(err.to_string()));
                 store_state.set_store_filter_ready(false);
                 result
             }
@@ -536,39 +674,89 @@ async fn serve_async(
     let result = tokio::try_join!(proxy_srv, metrics_srv, store_srv);
     signal_task.abort();
     result?;
-    info!("seriesgate shut down cleanly");
-    Ok(())
+
+    let exit = exit_code_for_shutdown(*shutdown_rx_final.borrow());
+    if exit == CliExit::Interrupted {
+        info!("seriesgate interrupted by SIGINT; shut down cleanly");
+    } else {
+        info!("seriesgate shut down cleanly");
+    }
+    Ok(exit)
 }
 
-async fn wait_for_shutdown(mut rx: watch::Receiver<bool>) {
-    if *rx.borrow_and_update() {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShutdownSignal {
+    SigInt,
+    SigTerm,
+}
+
+fn exit_code_for_shutdown(signal: Option<ShutdownSignal>) -> CliExit {
+    match signal {
+        Some(ShutdownSignal::SigInt) => CliExit::Interrupted,
+        Some(ShutdownSignal::SigTerm) | None => CliExit::Success,
+    }
+}
+
+async fn wait_for_shutdown(mut rx: watch::Receiver<Option<ShutdownSignal>>) {
+    if rx.borrow_and_update().is_some() {
         return;
     }
     while rx.changed().await.is_ok() {
-        if *rx.borrow_and_update() {
+        if rx.borrow_and_update().is_some() {
             return;
         }
     }
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
+#[cfg(unix)]
+struct ShutdownHandlers {
+    sigint: Option<tokio::signal::unix::Signal>,
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
 
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sigterm) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            sigterm.recv().await;
+#[cfg(unix)]
+impl ShutdownHandlers {
+    fn register() -> Self {
+        Self {
+            sigint: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok(),
+            sigterm: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok(),
         }
-    };
+    }
 
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+    async fn recv(mut self) -> ShutdownSignal {
+        let sigint = async {
+            if let Some(ref mut s) = self.sigint {
+                s.recv().await;
+            } else {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        };
+        let sigterm = async {
+            if let Some(ref mut s) = self.sigterm {
+                s.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            () = sigint => ShutdownSignal::SigInt,
+            () = sigterm => ShutdownSignal::SigTerm,
+        }
+    }
+}
 
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
+#[cfg(not(unix))]
+struct ShutdownHandlers;
+
+#[cfg(not(unix))]
+impl ShutdownHandlers {
+    fn register() -> Self {
+        Self
+    }
+
+    async fn recv(self) -> ShutdownSignal {
+        let _ = tokio::signal::ctrl_c().await;
+        ShutdownSignal::SigInt
     }
 }
 
@@ -674,12 +862,12 @@ mod tests {
 
     #[tokio::test]
     async fn shared_shutdown_watch_notifies_all_listeners() {
-        let (tx, rx) = watch::channel(false);
+        let (tx, rx) = watch::channel(None);
         let a = tokio::spawn(wait_for_shutdown(rx.clone()));
         let b = tokio::spawn(wait_for_shutdown(rx.clone()));
         let c = tokio::spawn(wait_for_shutdown(rx));
 
-        let _ = tx.send(true);
+        let _ = tx.send(Some(ShutdownSignal::SigTerm));
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             a.await.unwrap();
             b.await.unwrap();
@@ -687,5 +875,93 @@ mod tests {
         })
         .await
         .expect("all listener shutdown receivers should resolve together");
+    }
+
+    #[test]
+    fn cli_exit_codes_match_convexio_contract() {
+        assert_eq!(CliExit::Success as u8, 0);
+        assert_eq!(CliExit::Runtime as u8, 1);
+        assert_eq!(CliExit::Usage as u8, 2);
+        assert_eq!(CliExit::Validation as u8, 3);
+        assert_eq!(CliExit::Timeout as u8, 7);
+        assert_eq!(CliExit::Interrupted as u8, 130);
+
+        assert_eq!(CliError::Runtime("io failure".into()).exit_code(), CliExit::Runtime);
+        assert_eq!(CliError::Usage("bad flag".into()).exit_code(), CliExit::Usage);
+        assert_eq!(CliError::Validation("invalid config".into()).exit_code(), CliExit::Validation);
+        assert_eq!(CliError::Timeout("timed out".into()).exit_code(), CliExit::Timeout);
+        assert_eq!(CliError::Interrupted.exit_code(), CliExit::Interrupted);
+
+        assert_eq!(exit_code_for_shutdown(Some(ShutdownSignal::SigInt)), CliExit::Interrupted);
+        assert_eq!(exit_code_for_shutdown(Some(ShutdownSignal::SigTerm)), CliExit::Success);
+        assert_eq!(exit_code_for_shutdown(None), CliExit::Success);
+    }
+
+    #[test]
+    fn io_and_timeout_errors_classify_accurately() {
+        let timed_out = std::io::Error::new(std::io::ErrorKind::TimedOut, "socket timed out");
+        assert_eq!(classify_io_error("connect", &timed_out).exit_code(), CliExit::Timeout);
+
+        let not_found = std::io::Error::new(std::io::ErrorKind::NotFound, "no such file");
+        assert_eq!(classify_io_error("read config", &not_found).exit_code(), CliExit::Runtime);
+
+        let cfg_err = ConfigError::Validation("bad matcher".into());
+        assert_eq!(CliError::from(cfg_err).exit_code(), CliExit::Validation);
+    }
+
+    #[tokio::test]
+    async fn tokio_elapsed_maps_to_timeout_exit_code() {
+        let elapsed = tokio::time::timeout(std::time::Duration::from_nanos(1), std::future::pending::<()>()).await.unwrap_err();
+        let err = CliError::from(elapsed);
+        assert_eq!(err.exit_code(), CliExit::Timeout);
+    }
+
+    #[test]
+    fn no_color_and_tty_detection_follow_no_color_spec() {
+        assert!(!is_no_color(None));
+        assert!(!is_no_color(Some(OsStr::new(""))));
+        assert!(is_no_color(Some(OsStr::new("1"))));
+        assert!(is_no_color(Some(OsStr::new("0"))));
+        assert!(is_no_color(Some(OsStr::new("true"))));
+
+        // ANSI only when terminal AND NO_COLOR is unset or empty.
+        assert!(should_use_ansi(None, true));
+        assert!(should_use_ansi(Some(OsStr::new("")), true));
+        assert!(!should_use_ansi(Some(OsStr::new("1")), true));
+        assert!(!should_use_ansi(Some(OsStr::new("0")), true));
+        assert!(!should_use_ansi(None, false));
+        assert!(!should_use_ansi(Some(OsStr::new("1")), false));
+    }
+
+    #[test]
+    fn parse_cli_maps_usage_and_help_and_strips_ansi_when_no_color_or_non_tty() {
+        // Usage error with NO_COLOR=1 even when stderr is TTY -> exit 2, stderr only, zero ANSI.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let exit = parse_cli_from(["seriesgate", "--unknown-flag"], Some(OsStr::new("1")), true, true, &mut out, &mut err).unwrap_err();
+        assert_eq!(exit, CliExit::Usage);
+        assert!(out.is_empty(), "usage errors must not write to stdout");
+        let err_str = String::from_utf8(err).unwrap();
+        assert!(err_str.contains("--unknown-flag"), "expected flag mention in stderr: {err_str}");
+        assert!(!err_str.contains("\x1b["), "NO_COLOR=1 must suppress ANSI escapes: {err_str:?}");
+
+        // Usage error on non-TTY without NO_COLOR -> exit 2, zero ANSI.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let exit = parse_cli_from(["seriesgate", "check-config"], None, false, false, &mut out, &mut err).unwrap_err();
+        assert_eq!(exit, CliExit::Usage);
+        assert!(out.is_empty());
+        let err_str = String::from_utf8(err).unwrap();
+        assert!(!err_str.contains("\x1b["), "non-TTY stderr must suppress ANSI escapes: {err_str:?}");
+
+        // --help with NO_COLOR=1 -> exit 0, stdout only, zero ANSI.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let exit = parse_cli_from(["seriesgate", "--help"], Some(OsStr::new("1")), true, true, &mut out, &mut err).unwrap_err();
+        assert_eq!(exit, CliExit::Success);
+        assert!(err.is_empty(), "help must not write to stderr");
+        let out_str = String::from_utf8(out).unwrap();
+        assert!(out_str.contains("check-config"));
+        assert!(!out_str.contains("\x1b["), "NO_COLOR=1 must suppress ANSI escapes in help: {out_str:?}");
     }
 }

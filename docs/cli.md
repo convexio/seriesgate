@@ -95,10 +95,19 @@ Regenerate saved scripts after upgrading Seriesgate.
 | PowerShell | Run `seriesgate completions powershell > "$HOME/seriesgate.ps1"` and add `. "$HOME/seriesgate.ps1"` to your `$PROFILE`. |
 | Elvish | Append the output of `seriesgate completions elvish` to `~/.config/elvish/rc.elv`. Replace that block when upgrading. |
 
+## Output hygiene and `NO_COLOR`
+
+- Standard output carries data only (summaries, explain reports, JSON output, shell completions, `--help`, and `--version`).
+- Errors and structured server logs are written exclusively to standard error (`stderr`).
+- ANSI color is automatically disabled whenever `NO_COLOR` is set to any non-empty value (per [no-color.org](https://no-color.org/)) or when the target stream is not a terminal.
+
 ## Exit codes
 
 | Code | Meaning |
 | --- | --- |
-| `0` | Success, including help, version, completion generation, a completed explanation or clean server shutdown. |
-| `1` | Command failure, such as invalid TOML, unresolved secrets when requested, missing range parameters, invalid PromQL, serialization failure or a server error. |
-| `2` | Argument parsing failed, for example a missing required option, unknown flag or unsupported mode. |
+| `0` | Success, including help, version, completion generation, a completed explanation, or graceful `SIGTERM` server shutdown. |
+| `1` | Runtime, I/O, transport, or unexpected internal error (for example, unreadable configuration file, listener bind failure, serialization failure, or server error). |
+| `2` | CLI usage or argument parsing error (for example, missing required option, unknown flag, or unsupported mode). |
+| `3` | Configuration, domain validation, precondition, or query error (invalid TOML or schema, unresolved secret, `--mode store-filter` without `[store_filter].enabled = true`, missing range parameters, or invalid PromQL). |
+| `7` | Operation timed out. |
+| `130` | Interrupted by `SIGINT` (Ctrl-C). |
