@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use arc_swap::ArcSwap;
 use clap::{ColorChoice, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use seriesgate::api::proxy_router;
@@ -484,7 +483,11 @@ async fn serve_async(
 
     // Optional Phase 2 open HTTP remote-config pull & heartbeat loops.
     if let Some(rcfg) = remote_cfg {
-        let client = Arc::new(RemoteClient::new(rcfg.clone(), env!("CARGO_PKG_VERSION")).map_err(|err| CliError::Runtime(err.to_string()))?);
+        let client = Arc::new(
+            RemoteClient::new(rcfg.clone(), env!("CARGO_PKG_VERSION"))
+                .map_err(|err| CliError::Runtime(err.to_string()))?
+                .with_bound_listeners(state.bound_listeners().clone()),
+        );
         match client
             .apply_cached_startup(|cached_cfg| {
                 let rt = RuntimeState::from_config(cached_cfg)?;
@@ -495,6 +498,14 @@ async fn serve_async(
         {
             CachedStartupOutcome::Applied { sha256 } => {
                 info!(sha256 = %sha256, "bootstrapped seriesgate from cached remote configuration");
+            }
+            CachedStartupOutcome::RestartRequired { sha256, fields, error } => {
+                warn!(
+                    sha256 = %sha256,
+                    fields = ?fields,
+                    error = %error,
+                    "ignoring cached remote configuration with restart-required listener changes; retaining bootstrap runtime"
+                );
             }
             CachedStartupOutcome::Failed { sha256, error } => {
                 warn!(
@@ -629,7 +640,7 @@ async fn serve_async(
     }
 
     let proxy_app = proxy_router(Arc::clone(&state));
-    let store_cfg_swap = Arc::new(ArcSwap::from_pointee(state.runtime().config.clone()));
+    let store_cfg_swap = state.store_config_handle();
     let proxy_metrics = Arc::clone(&state.metrics);
     let store_metrics = Arc::clone(&state.metrics);
     let shutdown_state = Arc::clone(&state);
@@ -783,6 +794,10 @@ async fn run_remote_poll(client: &RemoteClient, state: &AppState) {
     match outcome {
         PollOutcome::Applied { .. } => state.metrics.inc_remote_poll("applied"),
         PollOutcome::NotModified => state.metrics.inc_remote_poll("not_modified"),
+        PollOutcome::RestartRequired { sha256, fields, error } => {
+            state.metrics.inc_remote_poll("restart_required");
+            warn!(sha256 = %sha256, fields = ?fields, error = %error, "remote configuration requires process restart; retaining last-known-good configuration");
+        }
         PollOutcome::ValidationFailed { sha256, error } => {
             state.metrics.inc_remote_poll("invalid");
             error!(sha256 = %sha256, error = %error, "remote configuration rejected; retaining last-known-good configuration");

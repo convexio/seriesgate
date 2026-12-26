@@ -298,3 +298,210 @@ async fn cached_startup_valid_pool_ca_commits_and_survives_control_plane_outage(
     assert_eq!(status, RemoteStatus::Degraded);
     assert!(last_error.is_some());
 }
+
+fn config_with_listeners(listen: &str, metrics_listen: &str, extra_policy: Option<&str>, store_filter_listen: Option<&str>) -> String {
+    let policy_block = extra_policy
+        .map(|name| {
+            format!(
+                r#"
+[[policies]]
+name = "{name}"
+groups = ["cn=g-{name},ou=groups,dc=example,dc=org"]
+allow = [{{ env = "prod" }}]
+"#
+            )
+        })
+        .unwrap_or_default();
+    let store_block = store_filter_listen
+        .map(|addr| {
+            format!(
+                r#"
+[store_filter]
+enabled = true
+listen = "{addr}"
+upstream_url = "http://thanos-store.example.internal:10901"
+"#
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        r#"
+listen = "{listen}"
+metrics_listen = "{metrics_listen}"
+
+[auth]
+mode = "trusted_header"
+[auth.trusted_header]
+bearer_tokens = ["tok-live"]
+
+[pools.operational]
+url = "http://thanos-ops.example.internal:9090"
+
+[[routes]]
+name = "default"
+when = {{}}
+pool = "operational"
+{policy_block}
+{store_block}
+"#
+    )
+}
+
+#[tokio::test]
+async fn remote_listener_lifecycle_enforces_bound_ports_and_hot_reloads_store_config() {
+    ensure_default_crypto_provider();
+
+    // Bind real proxy and metrics TCP listeners and reserve an unbound port for a rejected store_filter.
+    let _proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = _proxy_listener.local_addr().unwrap().to_string();
+    let _metrics_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metrics_addr = _metrics_listener.local_addr().unwrap().to_string();
+    let unbound_store_addr = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap()
+    };
+
+    let tmp = TempDirGuard::new("listener-lifecycle");
+    let cache_dir = tmp.0.join("cache");
+
+    let rev1_toml = config_with_listeners(&proxy_addr, &metrics_addr, Some("team-a"), None);
+    let rev1_sha = sha256_hex(rev1_toml.as_bytes());
+
+    let cp = MockControlPlane {
+        body: Arc::new(Mutex::new(rev1_toml.clone())),
+        if_none_match_seen: Arc::new(Mutex::new(Vec::new())),
+        heartbeats: Arc::new(Mutex::new(Vec::new())),
+    };
+    let app = Router::new()
+        .route("/agent/v1/seriesgate/config", get(handle_config))
+        .route("/agent/v1/seriesgate/heartbeat", post(handle_heartbeat))
+        .with_state(cp.clone());
+    let cp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cp_addr = cp_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(cp_listener, app).await;
+    });
+
+    let bootstrap_toml = config_with_listeners(&proxy_addr, &metrics_addr, None, None);
+    let state = AppState::new(RuntimeState::from_config(Config::from_toml_str(&bootstrap_toml).unwrap()).unwrap(), None);
+    let store_cfg_handle = state.store_config_handle();
+    assert!(store_cfg_handle.load().policies.is_empty());
+
+    let client = RemoteClient::new(remote_cfg(format!("http://{cp_addr}/agent/v1/seriesgate/config"), &cache_dir), "0.6.0")
+        .unwrap()
+        .with_bound_listeners(state.bound_listeners().clone());
+
+    // 1. Initial pull matching bound listeners applies and updates both runtime and store_config_handle.
+    let p1 = client
+        .poll_once(|next| {
+            let rt = RuntimeState::from_config(next)?;
+            state.swap_runtime(rt);
+            Ok(())
+        })
+        .await;
+    assert_eq!(p1, PollOutcome::Applied { sha256: rev1_sha.clone() });
+    assert_eq!(store_cfg_handle.load().policies.len(), 1);
+    assert_eq!(store_cfg_handle.load().policies[0].name, "team-a");
+    client.send_heartbeat(1, 1, HeartbeatCounters::default()).await.unwrap();
+    assert!(!cp.heartbeats.lock().unwrap()[0].1.restart_required);
+
+    // 2. Hot reload changing policies applies cleanly and live-updates StoreAPI store_config_handle.
+    let rev2_toml = config_with_listeners(&proxy_addr, &metrics_addr, Some("team-b"), None);
+    let rev2_sha = sha256_hex(rev2_toml.as_bytes());
+    *cp.body.lock().unwrap() = rev2_toml;
+    let p2 = client
+        .poll_once(|next| {
+            let rt = RuntimeState::from_config(next)?;
+            state.swap_runtime(rt);
+            Ok(())
+        })
+        .await;
+    assert_eq!(p2, PollOutcome::Applied { sha256: rev2_sha.clone() });
+    assert_eq!(state.runtime().config.policies[0].name, "team-b");
+    assert_eq!(store_cfg_handle.load().policies[0].name, "team-b");
+
+    // 3. Remote pull trying to enable [store_filter] on a new port is rejected fail-closed;
+    // the requested port is never bound and never falsely acknowledged as applied/healthy.
+    let rev3_toml = config_with_listeners(&proxy_addr, &metrics_addr, Some("team-c"), Some(&unbound_store_addr.to_string()));
+    let rev3_sha = sha256_hex(rev3_toml.as_bytes());
+    *cp.body.lock().unwrap() = rev3_toml.clone();
+    let p3 = client.poll_once(|_| panic!("restart-required revision must not reach runtime swap")).await;
+    let PollOutcome::RestartRequired { sha256, fields, .. } = p3 else {
+        panic!("expected RestartRequired, got {p3:?}");
+    };
+    assert_eq!(sha256, rev3_sha);
+    assert_eq!(fields, vec!["store_filter.enabled"]);
+    assert!(tokio::net::TcpStream::connect(unbound_store_addr).await.is_err(), "unbound store_filter port must remain closed");
+    assert_eq!(state.runtime().config.policies[0].name, "team-b");
+    assert_eq!(store_cfg_handle.load().policies[0].name, "team-b");
+
+    client.send_heartbeat(1, 1, HeartbeatCounters::default()).await.unwrap();
+    {
+        let hbs = cp.heartbeats.lock().unwrap();
+        let hb = &hbs[1].1;
+        assert_eq!(hb.status, RemoteStatus::ReloadFailed);
+        assert_eq!(hb.applied_hash.as_deref(), Some(rev2_sha.as_str()));
+        assert_eq!(hb.desired_hash.as_deref(), Some(rev3_sha.as_str()));
+        assert!(hb.restart_required);
+        assert_eq!(hb.pending_restart_fields, vec!["store_filter.enabled"]);
+    }
+
+    // 4. Cold restart with cached config enabling store_filter vs mismatched bootstrap -> rejected;
+    // cold restart with matching bootstrap listeners -> applies cleanly and reports Healthy.
+    DiskCache::new(&cache_dir).save(&rev3_toml, &rev3_sha).unwrap();
+    let mismatched_state = AppState::new(RuntimeState::from_config(Config::from_toml_str(&bootstrap_toml).unwrap()).unwrap(), None);
+    let mismatched_client = RemoteClient::new(remote_cfg(format!("http://{cp_addr}/agent/v1/seriesgate/config"), &cache_dir), "0.6.0")
+        .unwrap()
+        .with_bound_listeners(mismatched_state.bound_listeners().clone());
+    let cold_rejected = mismatched_client.apply_cached_startup(|_| panic!("must reject mismatched cached listeners")).await;
+    assert!(matches!(cold_rejected, CachedStartupOutcome::RestartRequired { ref sha256, ref fields, .. }
+        if sha256 == &rev3_sha && fields == &vec!["store_filter.enabled".to_owned()]));
+    assert_eq!(mismatched_client.status_snapshot().await.0, None);
+    assert!(mismatched_client.restart_status().await.0);
+
+    let matching_bootstrap_toml = config_with_listeners(&proxy_addr, &metrics_addr, None, Some(&unbound_store_addr.to_string()));
+    let matched_state = AppState::new(RuntimeState::from_config(Config::from_toml_str(&matching_bootstrap_toml).unwrap()).unwrap(), None);
+    let matched_client = RemoteClient::new(remote_cfg(format!("http://{cp_addr}/agent/v1/seriesgate/config"), &cache_dir), "0.6.0")
+        .unwrap()
+        .with_bound_listeners(matched_state.bound_listeners().clone());
+    let cold_applied = matched_client
+        .apply_cached_startup(|next| {
+            let rt = RuntimeState::from_config(next)?;
+            matched_state.swap_runtime(rt);
+            Ok(())
+        })
+        .await;
+    assert_eq!(cold_applied, CachedStartupOutcome::Applied { sha256: rev3_sha.clone() });
+    assert_eq!(matched_state.store_config_handle().load().policies[0].name, "team-c");
+    assert_eq!(matched_client.status_snapshot().await, (Some(rev3_sha), RemoteStatus::Healthy, None));
+    assert_eq!(matched_client.restart_status().await, (false, Vec::new()));
+}
+
+#[test]
+fn sighup_reload_from_disk_hot_reloads_store_config_and_rejects_listener_drift() {
+    ensure_default_crypto_provider();
+    let tmp = TempDirGuard::new("sighup-boundary");
+    let cfg_path = tmp.0.join("seriesgate.toml");
+
+    let initial = config_with_listeners("127.0.0.1:19090", "127.0.0.1:19091", Some("team-a"), None);
+    fs::write(&cfg_path, &initial).unwrap();
+
+    let state = AppState::new(RuntimeState::from_config(Config::from_toml_str(&initial).unwrap()).unwrap(), Some(cfg_path.clone()));
+    let store_handle = state.store_config_handle();
+    assert_eq!(store_handle.load().policies[0].name, "team-a");
+
+    // Hot-reloadable policy change on disk succeeds and updates both proxy and StoreAPI config handles.
+    let updated = config_with_listeners("127.0.0.1:19090", "127.0.0.1:19091", Some("team-b"), None);
+    fs::write(&cfg_path, &updated).unwrap();
+    state.reload_from_disk().expect("hot-reloadable policy update must succeed");
+    assert_eq!(state.runtime().config.policies[0].name, "team-b");
+    assert_eq!(store_handle.load().policies[0].name, "team-b");
+
+    // Listener change on disk is rejected fail-closed and retains last-known-good state.
+    let drifted = config_with_listeners("127.0.0.1:29090", "127.0.0.1:19091", Some("team-c"), None);
+    fs::write(&cfg_path, &drifted).unwrap();
+    let err = state.reload_from_disk().expect_err("listener change via SIGHUP must fail closed");
+    assert!(err.contains("restart required") && err.contains("listen"), "unexpected error: {err}");
+    assert_eq!(state.runtime().config.policies[0].name, "team-b");
+    assert_eq!(store_handle.load().policies[0].name, "team-b");
+}

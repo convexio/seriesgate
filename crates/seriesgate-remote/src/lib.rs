@@ -391,4 +391,130 @@ pool = "does_not_exist"
         assert!(!error.contains("private-startup-secret"));
         assert_eq!(client.status_snapshot().await, (None, RemoteStatus::ReloadFailed, Some(error)));
     }
+
+    #[tokio::test]
+    async fn listener_drift_rejects_fail_closed_reports_restart_required_and_clears_on_304_rollback() {
+        let (cp, addr) = spawn_mock_cp(VALID_CFG).await;
+        let cache_guard = TempDirGuard::new("listener-drift");
+        let remote_cfg = remote_config_for(format!("http://{addr}/agent/v1/seriesgate/config"), &cache_guard.0);
+        let bootstrap = Config::from_toml_str(VALID_CFG).unwrap();
+        let client = RemoteClient::new(remote_cfg, "0.6.0").unwrap().with_bound_listeners(seriesgate_core::ListenerSettings::from_config(&bootstrap));
+
+        // 1. Initial pull matching bound listeners applies cleanly.
+        let PollOutcome::Applied { sha256: rev1 } = client.poll_once(|_| Ok(())).await else {
+            panic!("expected initial Applied");
+        };
+        assert_eq!(client.restart_status().await, (false, Vec::new()));
+
+        client.send_heartbeat(1, 0, HeartbeatCounters::default()).await.unwrap();
+        {
+            let hbs = cp.heartbeats.lock().unwrap();
+            assert!(!hbs[0].1.restart_required);
+            assert!(hbs[0].1.pending_restart_fields.is_empty());
+            let json = serde_json::to_value(&hbs[0].1).unwrap();
+            assert_eq!(json["restart_required"], false);
+            assert!(json.get("pending_restart_fields").is_none(), "empty pending_restart_fields must be omitted");
+        }
+
+        // 2. Hot-reloadable change (extra pool) applies cleanly without restart.
+        let hot_cfg = format!("{VALID_CFG}\n[pools.analytical]\nurl = \"http://thanos-ana:9090\"\n");
+        *cp.body.lock().unwrap() = hot_cfg.clone();
+        let PollOutcome::Applied { sha256: rev2 } = client.poll_once(|_| Ok(())).await else {
+            panic!("expected hot-reload Applied");
+        };
+        assert_ne!(rev1, rev2);
+        assert_eq!(client.restart_status().await, (false, Vec::new()));
+
+        // 3. Revision altering listen + enabling store_filter is rejected fail-closed with restart_required metadata.
+        let drift_cfg = format!(
+            "listen = \"0.0.0.0:19090\"\n{hot_cfg}\n[store_filter]\nenabled = true\nlisten = \"0.0.0.0:10901\"\nupstream_url = \"http://thanos-store:10901\"\n"
+        );
+        let drift_sha = sha256_hex(drift_cfg.as_bytes());
+        *cp.body.lock().unwrap() = drift_cfg;
+        let outcome = client.poll_once(|_| panic!("restart-required config must not invoke apply_fn")).await;
+        let PollOutcome::RestartRequired { sha256, fields, error } = outcome else {
+            panic!("expected RestartRequired, got {outcome:?}");
+        };
+        assert_eq!(sha256, drift_sha);
+        assert_eq!(fields, vec!["listen", "store_filter.enabled"]);
+        assert!(error.contains("restart required"));
+        assert_eq!(client.restart_status().await, (true, vec!["listen".to_owned(), "store_filter.enabled".to_owned()]));
+        // Disk cache must still retain rev2 (never overwritten by rejected drift revision).
+        assert_eq!(DiskCache::new(&cache_guard.0).load().unwrap().map(|c| c.sha256), Some(rev2.clone()));
+
+        client.send_heartbeat(2, 0, HeartbeatCounters::default()).await.unwrap();
+        {
+            let hbs = cp.heartbeats.lock().unwrap();
+            let hb = &hbs[1].1;
+            assert_eq!(hbs[1].0.as_deref(), Some(rev2.as_str()));
+            assert_eq!(hb.status, RemoteStatus::ReloadFailed);
+            assert_eq!(hb.applied_hash.as_deref(), Some(rev2.as_str()));
+            assert_eq!(hb.desired_hash.as_deref(), Some(drift_sha.as_str()));
+            assert!(hb.restart_required);
+            assert_eq!(hb.pending_restart_fields, vec!["listen", "store_filter.enabled"]);
+        }
+
+        // 4. Rolling back to rev2 answers 304 Not Modified and clears restart_required + last_error.
+        *cp.body.lock().unwrap() = hot_cfg;
+        assert_eq!(client.poll_once(|_| panic!("304 rollback must not re-apply")).await, PollOutcome::NotModified);
+        assert_eq!(client.restart_status().await, (false, Vec::new()));
+        client.send_heartbeat(2, 0, HeartbeatCounters::default()).await.unwrap();
+        {
+            let hbs = cp.heartbeats.lock().unwrap();
+            let hb = &hbs[2].1;
+            assert_eq!(hb.status, RemoteStatus::Healthy);
+            assert_eq!(hb.applied_hash.as_deref(), Some(rev2.as_str()));
+            assert_eq!(hb.desired_hash.as_deref(), Some(rev2.as_str()));
+            assert!(!hb.restart_required);
+            assert!(hb.pending_restart_fields.is_empty());
+            assert!(hb.last_error.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_startup_listener_mismatch_rejects_fail_closed_until_bootstrap_matches() {
+        let cache_guard = TempDirGuard::new("cached-listener-mismatch");
+        let cached_toml = format!(
+            "listen = \"127.0.0.1:19990\"\n{VALID_CFG}\n[store_filter]\nenabled = true\nlisten = \"127.0.0.1:19991\"\nupstream_url = \"http://thanos-store:10901\"\n"
+        );
+        let cached_sha = sha256_hex(cached_toml.as_bytes());
+        DiskCache::new(&cache_guard.0).save(&cached_toml, &cached_sha).unwrap();
+
+        let (cp, addr) = spawn_mock_cp(&cached_toml).await;
+        let remote_cfg = remote_config_for(format!("http://{addr}/agent/v1/seriesgate/config"), &cache_guard.0);
+
+        // Cold restart with mismatched bootstrap listeners -> fail-closed RestartRequired, applied_hash stays None.
+        let mismatched_bootstrap = Config::from_toml_str(VALID_CFG).unwrap();
+        let client =
+            RemoteClient::new(remote_cfg.clone(), "0.6.0").unwrap().with_bound_listeners(seriesgate_core::ListenerSettings::from_config(&mismatched_bootstrap));
+        let startup = client.apply_cached_startup(|_| panic!("mismatched cached listener config must not apply")).await;
+        let CachedStartupOutcome::RestartRequired { sha256, fields, .. } = startup else {
+            panic!("expected CachedStartupOutcome::RestartRequired, got {startup:?}");
+        };
+        assert_eq!(sha256, cached_sha);
+        assert_eq!(fields, vec!["listen", "store_filter.enabled"]);
+        assert_eq!(client.status_snapshot().await.0, None);
+        assert_eq!(client.status_snapshot().await.1, RemoteStatus::ReloadFailed);
+        assert_eq!(client.restart_status().await, (true, vec!["listen".to_owned(), "store_filter.enabled".to_owned()]));
+
+        client.send_heartbeat(0, 0, HeartbeatCounters::default()).await.unwrap();
+        {
+            let hbs = cp.heartbeats.lock().unwrap();
+            assert_eq!(hbs[0].0, None);
+            assert_eq!(hbs[0].1.applied_hash, None);
+            assert_eq!(hbs[0].1.desired_hash.as_deref(), Some(cached_sha.as_str()));
+            assert_eq!(hbs[0].1.status, RemoteStatus::ReloadFailed);
+            assert!(hbs[0].1.restart_required);
+            assert_eq!(hbs[0].1.pending_restart_fields, vec!["listen", "store_filter.enabled"]);
+        }
+
+        // Cold restart after updating bootstrap config to match cached listeners -> applies cleanly!
+        let matching_bootstrap = Config::from_toml_str(&cached_toml).unwrap();
+        let matched_client =
+            RemoteClient::new(remote_cfg, "0.6.0").unwrap().with_bound_listeners(seriesgate_core::ListenerSettings::from_config(&matching_bootstrap));
+        let applied = matched_client.apply_cached_startup(|_| Ok(())).await;
+        assert_eq!(applied, CachedStartupOutcome::Applied { sha256: cached_sha.clone() });
+        assert_eq!(matched_client.status_snapshot().await, (Some(cached_sha), RemoteStatus::Healthy, None));
+        assert_eq!(matched_client.restart_status().await, (false, Vec::new()));
+    }
 }

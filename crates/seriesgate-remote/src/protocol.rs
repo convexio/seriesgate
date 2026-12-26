@@ -38,6 +38,13 @@ pub struct HeartbeatPayload {
     pub desired_hash: Option<String>,
     pub status: RemoteStatus,
     pub last_error: Option<String>,
+    /// True when the latest desired revision changed startup-bound listener or transport settings
+    /// and was rejected fail-closed pending a process restart.
+    #[serde(default)]
+    pub restart_required: bool,
+    /// Canonical list of startup-bound listener or transport fields requiring a process restart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_restart_fields: Vec<String>,
     pub uptime_secs: u64,
     pub pools: usize,
     pub policies: usize,
