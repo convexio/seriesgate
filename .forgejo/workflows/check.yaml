@@ -64,7 +64,7 @@ jobs:
     if: needs.plan.outputs.skip_check != 'true' && needs.plan.outputs.rust_changed == 'true'
     runs-on: ci-kata-large
     container:
-      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/rust-ci:main-2317@sha256:f97672a8ed161533145c21737b05c971c97c08304adccd0146c750f3b2b503da
+      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/rust-ci:1.5.2@sha256:b0eeb3429c215474de9700c3ed6bce3de29d0e165f39198ae49988f935f5ac39
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: "0"
@@ -225,7 +225,7 @@ jobs:
     if: needs.plan.outputs.skip_check != 'true'
     runs-on: ci-kata
     container:
-      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/release-tools:main-2316@sha256:7220213d4e4f5fb7df1b414abb4b040e43d2c081732f26c99f8b484a345270b9
+      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/release-tools:1.5.2@sha256:6732187569e821612715d0004d0a0528489a1ad8455d3f6fd3466bd8f9ed458a
     env:
       REGISTRY_HOST: afar-unnamed-tripping-matchbook-speech-finer.hf40.de
       DOCS_REPO: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/seriesgate-docs
@@ -284,7 +284,7 @@ jobs:
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     runs-on: ci-kata-large
     container:
-      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/rust-ci:main-2317@sha256:f97672a8ed161533145c21737b05c971c97c08304adccd0146c750f3b2b503da
+      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/rust-ci:1.5.2@sha256:b0eeb3429c215474de9700c3ed6bce3de29d0e165f39198ae49988f935f5ac39
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: "0"
