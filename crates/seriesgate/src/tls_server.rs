@@ -3,6 +3,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use axum::Router;
@@ -15,12 +16,27 @@ use hyper_util::server::conn::auto::Builder;
 use seriesgate_core::ServerTlsConfig;
 use seriesgate_identity::tls::{ReloadableTlsAcceptor, TlsReloadCallback, extract_peer_identity};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, watch};
+use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 use tracing::{debug, warn};
 
 use crate::metrics::Metrics;
+
+/// Default maximum time to wait for active HTTPS connections to drain during graceful shutdown.
+pub const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow_and_update() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow_and_update() {
+            return;
+        }
+    }
+}
 
 /// Serve `router` over TLS/mTLS on `listener`, injecting verified [`seriesgate_identity::PeerIdentity`]
 /// into request extensions on every connection presenting a verified client certificate,
@@ -46,6 +62,23 @@ pub async fn serve_tls_with_reload<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    serve_tls_with_reload_and_drain_timeout(listener, router, tls_cfg, reload_rx, metrics, shutdown, DEFAULT_DRAIN_TIMEOUT).await
+}
+
+/// Serve `router` over TLS/mTLS on `listener` with live certificate hot-reload and a configurable
+/// bounded graceful connection drain deadline after `shutdown` resolves.
+pub async fn serve_tls_with_reload_and_drain_timeout<F>(
+    listener: TcpListener,
+    router: Router,
+    tls_cfg: &ServerTlsConfig,
+    reload_rx: Option<broadcast::Receiver<()>>,
+    metrics: Option<Arc<Metrics>>,
+    shutdown: F,
+    drain_timeout: Duration,
+) -> Result<(), String>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let on_reload: Option<TlsReloadCallback> = metrics.map(|m| {
         Arc::new(move |ok: bool| {
             m.inc_tls_reload(if ok { "ok" } else { "error" });
@@ -61,13 +94,18 @@ where
         let _ = stop_rx.await;
     }));
 
+    let (conn_shutdown_tx, conn_shutdown_rx) = watch::channel(false);
+    let mut connections: JoinSet<()> = JoinSet::new();
+
     tokio::pin!(shutdown);
 
     loop {
         tokio::select! {
+            biased;
             _ = &mut shutdown => {
                 break;
             }
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
             accepted = listener.accept() => {
                 let (stream, remote_addr) = match accepted {
                     Ok(pair) => pair,
@@ -78,12 +116,19 @@ where
                 };
                 let acceptor: Arc<TlsAcceptor> = acceptor_swap.load_full();
                 let app = router.clone();
+                let mut conn_shutdown_rx = conn_shutdown_rx.clone();
 
-                tokio::spawn(async move {
-                    let tls_stream = match acceptor.accept(stream).await {
-                        Ok(s) => s,
-                        Err(err) => {
-                            debug!(peer = %remote_addr, error = %err, "TLS handshake failed");
+                connections.spawn(async move {
+                    let tls_stream = tokio::select! {
+                        res = acceptor.accept(stream) => match res {
+                            Ok(s) => s,
+                            Err(err) => {
+                                debug!(peer = %remote_addr, error = %err, "TLS handshake failed");
+                                return;
+                            }
+                        },
+                        () = wait_for_shutdown(&mut conn_shutdown_rx) => {
+                            debug!(peer = %remote_addr, "aborting incomplete TLS handshake on shutdown");
                             return;
                         }
                     };
@@ -105,11 +150,39 @@ where
                     });
 
                     let builder = Builder::new(TokioExecutor::new());
-                    if let Err(err) = builder.serve_connection(io, svc).await {
+                    let conn = builder.serve_connection(io, svc);
+                    tokio::pin!(conn);
+
+                    let served = tokio::select! {
+                        res = conn.as_mut() => res,
+                        () = wait_for_shutdown(&mut conn_shutdown_rx) => {
+                            conn.as_mut().graceful_shutdown();
+                            conn.await
+                        }
+                    };
+                    if let Err(err) = served {
                         debug!(peer = %remote_addr, error = %err, "HTTPS connection closed with error");
                     }
                 });
             }
+        }
+    }
+
+    drop(listener);
+    let _ = conn_shutdown_tx.send(true);
+
+    if !connections.is_empty() {
+        let drain_res = tokio::time::timeout(drain_timeout, async { while connections.join_next().await.is_some() {} }).await;
+
+        if drain_res.is_err() {
+            let remaining = connections.len();
+            warn!(
+                remaining,
+                drain_timeout_ms = drain_timeout.as_millis() as u64,
+                "HTTPS graceful shutdown drain deadline expired; aborting remaining connections"
+            );
+            connections.abort_all();
+            while connections.join_next().await.is_some() {}
         }
     }
 
