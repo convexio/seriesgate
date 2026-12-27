@@ -37,7 +37,7 @@ jobs:
     if: needs.check-token.outputs.ready == 'true'
     runs-on: ci-kata
     container:
-      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/release-tools:1.5.4@sha256:66e47aef87cf55b4265baa9877b1fad3e22a7a48188427a24b808bc150214e94
+      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/release-tools:1.6.1@sha256:9651be0deeff1151a7a8812f651bebd2b06a233719e162fbd403fde676bcad5c
     steps:
       - name: Promote verified docs image
         uses: https://pkg.hf40.de/ops/ci-kit/actions/promote@v1

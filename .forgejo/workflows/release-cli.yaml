@@ -32,7 +32,7 @@ jobs:
     name: Build Linux Binaries (amd64 & arm64)
     runs-on: ci-kata-large
     container:
-      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/rust-ci:1.5.4@sha256:ae8595c1ede522ce5722e3c3e63a1553c4987cefcd6b93ea24e06b6d9e3739c7
+      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/rust-ci:1.6.1@sha256:5cbbc079494221fed8a687851677cf54081d6b184e35a280d6e970618aa6811a
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: "0"
@@ -170,7 +170,7 @@ jobs:
     if: ${{ github.ref_type == 'tag' }}
     runs-on: ci-kata
     container:
-      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/release-tools:1.5.4@sha256:66e47aef87cf55b4265baa9877b1fad3e22a7a48188427a24b808bc150214e94
+      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/release-tools:1.6.1@sha256:9651be0deeff1151a7a8812f651bebd2b06a233719e162fbd403fde676bcad5c
     steps:
       - name: Checkout repository
         uses: https://pkg.hf40.de/ops/ci-kit/actions/git-checkout@v1
@@ -273,7 +273,7 @@ jobs:
     if: needs.check-oci-token.outputs.ready == 'true'
     runs-on: ci-kata
     container:
-      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/release-tools:1.5.4@sha256:66e47aef87cf55b4265baa9877b1fad3e22a7a48188427a24b808bc150214e94
+      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/release-tools:1.6.1@sha256:9651be0deeff1151a7a8812f651bebd2b06a233719e162fbd403fde676bcad5c
     steps:
       - name: Promote verified docs OCI image to release tag
         uses: https://pkg.hf40.de/ops/ci-kit/actions/promote-release@v1
