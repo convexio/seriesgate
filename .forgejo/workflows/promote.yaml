@@ -35,9 +35,16 @@ jobs:
     name: Promote verified docs image
     needs: [check-token]
     if: needs.check-token.outputs.ready == 'true'
-    uses: ops/ci-kit/.forgejo/workflows/promote.yaml@v1
-    with:
-      images: convexio/seriesgate-docs
-      registry_username: seriesgate-packages
-      project_label: seriesgate
-    secrets: inherit
+    runs-on: ci-kata
+    container:
+      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/release-tools:1.5.4@sha256:66e47aef87cf55b4265baa9877b1fad3e22a7a48188427a24b808bc150214e94
+    steps:
+      - name: Promote verified docs image
+        uses: https://pkg.hf40.de/ops/ci-kit/actions/promote@v1
+        with:
+          token: ${{ github.token }}
+          package_token: ${{ secrets.PACKAGE_TOKEN }}
+          renovate_trigger_token: ${{ secrets.RENOVATE_TRIGGER_TOKEN }}
+          images: convexio/seriesgate-docs
+          registry_username: seriesgate-packages
+          project_label: seriesgate
