@@ -1,3 +1,4 @@
+import '@ops/docs-kit/compat';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Config } from '@docusaurus/types';
