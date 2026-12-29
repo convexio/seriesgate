@@ -160,6 +160,12 @@ jobs:
           fetch-depth: 1
           lfs: false
 
+      - name: Audit site dependencies
+        uses: https://pkg.hf40.de/ops/ci-kit/actions/npm-audit@v1
+        with:
+          dir: site
+          audit_level: high
+
       - name: Build Docusaurus site, typecheck, and assemble layer
         env:
           TREE_SHA: ${{ needs.plan.outputs.tree_sha }}
