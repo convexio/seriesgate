@@ -5,6 +5,24 @@ templates:
   - pdb.yaml
   - servicemonitor.yaml
 tests:
+  - it: inherits the chart application version when no image tag is configured
+    template: deployment.yaml
+    chart:
+      appVersion: "1.2.3"
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/convexio/seriesgate:1.2.3
+
+  - it: preserves an explicit tag and digest
+    template: deployment.yaml
+    set:
+      image.tag: "1.2.3@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/convexio/seriesgate:1.2.3@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
   - it: enforces non-root distroless security context and metrics probes by default
     template: deployment.yaml
     asserts:
