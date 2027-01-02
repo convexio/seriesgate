@@ -2,5 +2,14 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "local>enno/renovate:application"
+  ],
+  "packageRules": [
+    {
+      "description": "The chart's empty image tag inherits Chart.appVersion at release time.",
+      "matchManagers": ["helm-values"],
+      "matchFileNames": ["charts/seriesgate/values.yaml"],
+      "matchPackageNames": ["ghcr.io/convexio/seriesgate"],
+      "pinDigests": false
+    }
   ]
 }
