@@ -74,7 +74,7 @@ jobs:
     if: needs.plan.outputs.skip_check != 'true'
     runs-on: ci-kata
     container:
-      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/release-tools:1.6.3@sha256:2a2c6182381d49dfb8e3314c6e3683e12a769c66d1d4142d4f29cef5c67dcde0
+      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/release-tools:1.6.4@sha256:d56860e49f9f502325856a655335626436468c11074a52f5caff40ba42948a62
     steps:
       - name: Run repository checks
         uses: https://pkg.hf40.de/ops/ci-kit/actions/repo-check@v1
@@ -87,7 +87,7 @@ jobs:
     if: needs.plan.outputs.skip_check != 'true' && needs.plan.outputs.rust_changed == 'true'
     runs-on: ci-kata-large
     container:
-      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/rust-ci:1.6.3@sha256:bbfe3a3d34ef24917da9bb585d49ae076404a72d355fc72984067e1db0444770
+      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/rust-ci:1.6.4@sha256:91472d72a626aec314220facd4419b1c7056ccd2d2c8bd72324064e8f7da0451
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: "0"
@@ -136,7 +136,7 @@ jobs:
     if: needs.plan.outputs.skip_check != 'true' && needs.plan.outputs.helm_changed == 'true'
     runs-on: ci-kata
     container:
-      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/release-tools:1.6.3@sha256:2a2c6182381d49dfb8e3314c6e3683e12a769c66d1d4142d4f29cef5c67dcde0
+      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/release-tools:1.6.4@sha256:d56860e49f9f502325856a655335626436468c11074a52f5caff40ba42948a62
     steps:
       - name: Validate Helm charts
         uses: https://pkg.hf40.de/ops/ci-kit/actions/helm-check@v1
@@ -260,7 +260,7 @@ jobs:
     if: needs.plan.outputs.skip_check != 'true'
     runs-on: ci-kata
     container:
-      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/release-tools:1.6.3@sha256:2a2c6182381d49dfb8e3314c6e3683e12a769c66d1d4142d4f29cef5c67dcde0
+      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/release-tools:1.6.4@sha256:d56860e49f9f502325856a655335626436468c11074a52f5caff40ba42948a62
     env:
       REGISTRY_HOST: afar-unnamed-tripping-matchbook-speech-finer.hf40.de
       DOCS_REPO: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/convexio/seriesgate-docs
@@ -319,7 +319,7 @@ jobs:
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     runs-on: ci-kata-large
     container:
-      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/rust-ci:1.6.3@sha256:bbfe3a3d34ef24917da9bb585d49ae076404a72d355fc72984067e1db0444770
+      image: afar-unnamed-tripping-matchbook-speech-finer.hf40.de/ops/rust-ci:1.6.4@sha256:91472d72a626aec314220facd4419b1c7056ccd2d2c8bd72324064e8f7da0451
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: "0"
